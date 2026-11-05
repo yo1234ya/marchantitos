@@ -9,7 +9,6 @@ import {
   type GeoJSONSource
 } from 'maplibre-gl';
 import * as turf from '@turf/turf';
-
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './App.css';
@@ -18,25 +17,34 @@ setWorkerUrl(workerUrl);
 
 type Coordenada = [number, number];
 type Linea = [Coordenada, Coordenada];
-type Tramo = { inicio: Coordenada; fin: Coordenada };
 type Guias = { a: Linea; b: Linea };
+type Tramo = { inicio: Coordenada; fin: Coordenada };
 type TipoCalle = 'local' | 'secundaria' | 'principal';
 type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra';
+type ModoCentral = 'doble' | 'sencilla';
 
-const CARRILES = [
-  { id: 'Perimetral A', color: '#55B894' },
-  { id: 'Central A', color: '#628FCF' },
-  { id: 'Central B', color: '#957CC6' },
-  { id: 'Perimetral B', color: '#E5AE62' }
-] as const;
+type CarrilBase =
+    | 'Perimetral A'
+    | 'Central A'
+    | 'Central B'
+    | 'Central sencilla'
+    | 'Perimetral B';
 
-type Carril = (typeof CARRILES)[number]['id'];
+type Carril = CarrilBase | 'Central fusionado';
+
+type Parte = {
+  id: string;
+  carril: CarrilBase;
+  desde: number;
+  hasta: number;
+};
 
 type Puesto = {
   id: string;
   carril: Carril;
   desde: number;
   hasta: number;
+  partes?: Parte[];
 };
 
 type Cuadra = {
@@ -47,6 +55,7 @@ type Cuadra = {
   anchoPerimetral: number;
   anchoCentral: number;
   guiasManuales: Guias | null;
+  modoCentral: ModoCentral;
   puestos: Puesto[];
 };
 
@@ -65,7 +74,15 @@ type Proyecto = {
   cuadras: Cuadra[];
 };
 
+type Arrastre = {
+  cuadraId: string;
+  anteriorId: string;
+  siguienteId: string;
+  carril: CarrilBase;
+};
+
 const ALMACEN = 'marchantitos-editor-v2';
+const TOL = 0.00001;
 
 const DIAS = [
   'Lunes',
@@ -77,25 +94,33 @@ const DIAS = [
   'Domingo'
 ];
 
-const TIPOS_CALLE: Record<
+const COLORES: Record<Carril, string> = {
+  'Perimetral A': '#55B894',
+  'Central A': '#628FCF',
+  'Central B': '#957CC6',
+  'Central sencilla': '#658DBB',
+  'Central fusionado': '#397EAF',
+  'Perimetral B': '#E5AE62'
+};
+
+const TIPOS: Record<
     TipoCalle,
-    { nombre: string; baseZ17: number }
+    { nombre: string; base: number }
 > = {
   local: {
     nombre: 'Local',
-    baseZ17: 9
+    base: 9
   },
   secundaria: {
     nombre: 'Secundaria',
-    baseZ17: 12
+    base: 12
   },
   principal: {
     nombre: 'Avenida principal',
-    baseZ17: 17
+    base: 17
   }
 };
 
-// Anchos que utilizamos para el zoom proporcional.
 const ANCHOS_Z17: Record<string, number> = {
   road_minor: 9,
   road_minor_casing: 11,
@@ -111,29 +136,75 @@ const ANCHOS_Z17: Record<string, number> = {
 };
 
 // --------------------------------------------------
-// GUARDADO LOCAL
+// ALMACENAMIENTO LOCAL
 // --------------------------------------------------
 
 function cargarProyecto(): Proyecto {
   try {
-    const texto = localStorage.getItem(ALMACEN);
+    const raw = localStorage.getItem(ALMACEN);
 
-    if (!texto) {
+    if (!raw) {
       return {
         tianguis: null,
         cuadras: []
       };
     }
 
-    const datos = JSON.parse(texto) as Proyecto;
+    const dato = JSON.parse(raw) as Proyecto;
 
-    if (!datos || !Array.isArray(datos.cuadras)) {
-      throw new Error('Formato incorrecto');
+    if (!dato || !Array.isArray(dato.cuadras)) {
+      throw new Error('Formato inválido');
     }
 
-    return datos;
+    return {
+      tianguis: dato.tianguis ?? null,
 
-  } catch {
+      cuadras: dato.cuadras.map(c => ({
+        ...c,
+
+        modoCentral:
+            c.modoCentral === 'sencilla'
+                ? 'sencilla'
+                : 'doble',
+
+        guiasManuales: c.guiasManuales ?? null,
+
+        puestos: Array.isArray(c.puestos)
+            ? c.puestos.map(p => {
+              // Compatibilidad con fusiones de
+              // la versión anterior.
+              if (
+                  p.carril === 'Central fusionado' &&
+                  !p.partes
+              ) {
+                return {
+                  ...p,
+                  partes: [
+                    {
+                      id: `${p.id}-A`,
+                      carril: 'Central A' as CarrilBase,
+                      desde: p.desde,
+                      hasta: p.hasta
+                    },
+                    {
+                      id: `${p.id}-B`,
+                      carril: 'Central B' as CarrilBase,
+                      desde: p.desde,
+                      hasta: p.hasta
+                    }
+                  ]
+                };
+              }
+
+              return p;
+            })
+            : []
+      }))
+    };
+
+  } catch (e) {
+    console.warn('No se pudo cargar el proyecto:', e);
+
     return {
       tianguis: null,
       cuadras: []
@@ -145,41 +216,42 @@ function cargarProyecto(): Proyecto {
 // UTILIDADES GEOMÉTRICAS
 // --------------------------------------------------
 
-function coordenada(p: number[]): Coordenada {
-  return [p[0], p[1]];
+function coord(v: number[]): Coordenada {
+  return [v[0], v[1]];
 }
 
 function interpolar(
-    linea: Linea,
-    fraccion: number
+    l: Linea,
+    f: number
 ): Coordenada {
-  const forma = turf.lineString(linea);
+  const linea = turf.lineString(l);
 
-  const metros = turf.length(forma, {
-    units: 'meters'
-  });
+  const largo = turf.length(
+      linea,
+      { units: 'meters' }
+  );
 
-  return coordenada(
+  return coord(
       turf.along(
-          forma,
-          metros * Math.max(0, Math.min(1, fraccion)),
+          linea,
+          largo * Math.max(0, Math.min(1, f)),
           { units: 'meters' }
       ).geometry.coordinates
   );
 }
 
-function desplazar(
-    punto: Coordenada,
+function mover(
+    p: Coordenada,
     rumbo: number,
     metros: number
 ): Coordenada {
-  if (Math.abs(metros) < 0.000001) {
-    return punto;
+  if (Math.abs(metros) < 1e-8) {
+    return p;
   }
 
-  return coordenada(
+  return coord(
       turf.destination(
-          turf.point(punto),
+          turf.point(p),
           Math.abs(metros),
           rumbo + (metros >= 0 ? 90 : -90),
           { units: 'meters' }
@@ -187,36 +259,41 @@ function desplazar(
   );
 }
 
-function poligonoDe(vertices: Coordenada[]) {
+function poligono(vertices: Coordenada[]) {
   return turf.polygon([
     [...vertices, vertices[0]]
   ]);
 }
 
+function puntoMedio(l: Linea) {
+  return interpolar(l, 0.5);
+}
+
 // --------------------------------------------------
-// GUÍAS AUTOMÁTICAS DE CADA CUADRA
+// GUÍAS AUTOMÁTICAS
 // --------------------------------------------------
 
 function obtenerGuias(
-    cuadra: Cuadra,
+    c: Cuadra,
     anchoVisual: number
 ): Guias {
-  // Si el administrador corrigió las guías,
-  // utilizar esas posiciones.
-  if (cuadra.guiasManuales) {
-    return cuadra.guiasManuales;
+  if (c.guiasManuales) {
+    return c.guiasManuales;
   }
 
-  const { inicio, fin } = cuadra.tramo;
+  const linea: Linea = [
+    c.tramo.inicio,
+    c.tramo.fin
+  ];
 
   const a = interpolar(
-      [inicio, fin],
-      cuadra.recorte / 100
+      linea,
+      c.recorte / 100
   );
 
   const b = interpolar(
-      [inicio, fin],
-      1 - cuadra.recorte / 100
+      linea,
+      1 - c.recorte / 100
   );
 
   const rumbo = turf.bearing(
@@ -226,100 +303,370 @@ function obtenerGuias(
 
   const lat = (a[1] + b[1]) / 2;
 
-  const metrosPorPixel =
+  const metrosPixel =
       156543.03392804097 *
       Math.cos(lat * Math.PI / 180) /
       2 ** 17;
 
   const mitad =
-      TIPOS_CALLE[cuadra.tipoCalle].baseZ17 *
+      TIPOS[c.tipoCalle].base *
       anchoVisual *
-      metrosPorPixel /
+      metrosPixel /
       2;
 
   return {
     a: [
-      desplazar(a, rumbo, -mitad),
-      desplazar(b, rumbo, -mitad)
+      mover(a, rumbo, -mitad),
+      mover(b, rumbo, -mitad)
     ],
+
     b: [
-      desplazar(a, rumbo, mitad),
-      desplazar(b, rumbo, mitad)
+      mover(a, rumbo, mitad),
+      mover(b, rumbo, mitad)
     ]
   };
 }
 
 // --------------------------------------------------
-// DISTRIBUCIÓN TRANSVERSAL DE PUESTOS
+// DISTRIBUCIÓN DE CARRILES
 // --------------------------------------------------
 
 function seccion(
-    guias: Guias,
-    fraccion: number,
-    anchoPerimetral: number,
-    anchoCentral: number
+    g: Guias,
+    f: number,
+    per: number,
+    central: number
 ): Record<Carril, Linea> {
-  const bordeA = interpolar(
-      guias.a,
-      fraccion
-  );
-
-  const bordeB = interpolar(
-      guias.b,
-      fraccion
-  );
+  const a = interpolar(g.a, f);
+  const b = interpolar(g.b, f);
 
   const rumbo = turf.bearing(
-      turf.point(bordeA),
-      turf.point(bordeB)
+      turf.point(a),
+      turf.point(b)
   );
 
   const total = turf.distance(
-      turf.point(bordeA),
-      turf.point(bordeB),
+      turf.point(a),
+      turf.point(b),
       { units: 'meters' }
   );
 
-  // Las centrales se ajustan al espacio disponible.
-  const central = Math.min(
-      anchoCentral,
+  const mitad = total / 2;
+
+  const semiCentral = Math.min(
+      central,
       total * 0.35
   );
 
-  // Permitir desplazamientos más allá de los bordes
-  // para que los perimetrales crezcan hacia la manzana.
-  const punto = (m: number): Coordenada => {
-    return coordenada(
-        turf.destination(
-            turf.point(bordeA),
-            Math.abs(m),
-            rumbo + (m >= 0 ? 0 : 180),
-            { units: 'meters' }
-        ).geometry.coordinates
-    );
-  };
+  const punto = (m: number): Coordenada =>
+      coord(
+          turf.destination(
+              turf.point(a),
+              Math.abs(m),
+              rumbo + (m < 0 ? 180 : 0),
+              { units: 'meters' }
+          ).geometry.coordinates
+      );
 
   return {
     'Perimetral A': [
-      punto(-anchoPerimetral),
+      punto(-per),
       punto(0)
     ],
 
     'Central A': [
-      punto(total / 2 - central),
-      punto(total / 2)
+      punto(mitad - semiCentral),
+      punto(mitad)
     ],
 
     'Central B': [
-      punto(total / 2),
-      punto(total / 2 + central)
+      punto(mitad),
+      punto(mitad + semiCentral)
+    ],
+
+    'Central sencilla': [
+      punto(mitad - semiCentral),
+      punto(mitad + semiCentral)
+    ],
+
+    'Central fusionado': [
+      punto(mitad - semiCentral),
+      punto(mitad + semiCentral)
     ],
 
     'Perimetral B': [
       punto(total),
-      punto(total + anchoPerimetral)
+      punto(total + per)
     ]
   };
+}
+
+function carrilesDe(c: Cuadra): CarrilBase[] {
+  return c.modoCentral === 'doble'
+      ? [
+        'Perimetral A',
+        'Central A',
+        'Central B',
+        'Perimetral B'
+      ]
+      : [
+        'Perimetral A',
+        'Central sencilla',
+        'Perimetral B'
+      ];
+}
+
+function esCentral(c: Carril): boolean {
+  return (
+      c !== 'Perimetral A' &&
+      c !== 'Perimetral B'
+  );
+}
+
+// --------------------------------------------------
+// PIEZAS INTERNAS DE LOS PUESTOS
+// --------------------------------------------------
+
+function piezas(p: Puesto): Parte[] {
+  return p.partes?.length
+      ? p.partes
+      : [{
+        id: p.id,
+        carril: p.carril as CarrilBase,
+        desde: p.desde,
+        hasta: p.hasta
+      }];
+}
+
+function piezasOcupando(
+    p: Puesto,
+    carril: CarrilBase
+): Parte[] {
+  return piezas(p).filter(
+      x => x.carril === carril
+  );
+}
+
+function minimo(c: Cuadra): number {
+  const largo = turf.distance(
+      turf.point(c.tramo.inicio),
+      turf.point(c.tramo.fin),
+      { units: 'meters' }
+  );
+
+  return Math.min(
+      0.2,
+      Math.max(
+          0.005,
+          1.5 / Math.max(largo, 1)
+      )
+  );
+}
+
+// --------------------------------------------------
+// COMPROBAR ADYACENCIA
+// --------------------------------------------------
+
+// Dos puestos se consideran adyacentes cuando
+// comparten un lado, no solamente una esquina.
+//
+// Permite:
+// - Puestos consecutivos de la misma fila.
+// - Puestos enfrentados de Central A y Central B.
+//
+// No permite fusionar a través de los pasillos.
+
+function sonAdyacentes(
+    a: Parte,
+    b: Parte
+): boolean {
+  if (a.carril === b.carril) {
+    return (
+        Math.abs(a.hasta - b.desde) <= TOL ||
+        Math.abs(b.hasta - a.desde) <= TOL
+    );
+  }
+
+  const enfrentadas =
+      (
+          a.carril === 'Central A' &&
+          b.carril === 'Central B'
+      ) ||
+      (
+          a.carril === 'Central B' &&
+          b.carril === 'Central A'
+      );
+
+  return (
+      enfrentadas &&
+      Math.min(a.hasta, b.hasta) -
+      Math.max(a.desde, b.desde) > TOL
+  );
+}
+
+// Verifica que todas las piezas seleccionadas
+// formen una zona conectada.
+//
+// No exige que las divisiones de ambas filas
+// centrales coincidan.
+
+function validarFusion(
+    c: Cuadra,
+    ids: string[]
+): {
+  valido: boolean;
+  razon: string;
+  partes: Parte[];
+} {
+  const elegidos = c.puestos.filter(
+      p => ids.includes(p.id)
+  );
+
+  if (elegidos.length < 2) {
+    return {
+      valido: false,
+      razon: 'Selecciona al menos dos puestos.',
+      partes: []
+    };
+  }
+
+  const todas = elegidos.flatMap(piezas);
+
+  const vistos = new Set<number>([0]);
+  const cola = [0];
+
+  while (cola.length) {
+    const i = cola.shift()!;
+
+    for (let j = 0; j < todas.length; j++) {
+      if (
+          !vistos.has(j) &&
+          sonAdyacentes(todas[i], todas[j])
+      ) {
+        vistos.add(j);
+        cola.push(j);
+      }
+    }
+  }
+
+  if (vistos.size !== todas.length) {
+    return {
+      valido: false,
+      razon:
+          'Los puestos seleccionados no forman una superficie ' +
+          'continua. Selecciona también los que faltan entre ellos.',
+      partes: todas
+    };
+  }
+
+  return {
+    valido: true,
+    razon: '',
+    partes: todas
+  };
+}
+
+// --------------------------------------------------
+// GEOMETRÍA DE UN PUESTO
+// --------------------------------------------------
+
+function poligonoParte(
+    c: Cuadra,
+    g: Guias,
+    p: Parte
+) {
+  const a = seccion(
+      g,
+      p.desde,
+      c.anchoPerimetral,
+      c.anchoCentral
+  )[p.carril];
+
+  const b = seccion(
+      g,
+      p.hasta,
+      c.anchoPerimetral,
+      c.anchoCentral
+  )[p.carril];
+
+  return turf.polygon([
+    [
+      a[0],
+      b[0],
+      b[1],
+      a[1],
+      a[0]
+    ]
+  ]);
+}
+
+function figuraPuesto(
+    c: Cuadra,
+    g: Guias,
+    p: Puesto
+) {
+  const partes = piezas(p);
+
+  const poligonos = partes.map(
+      x => poligonoParte(c, g, x)
+  );
+
+  if (poligonos.length === 1) {
+    return poligonos[0];
+  }
+
+  try {
+    // Turf elimina los límites internos y crea
+    // un único polígono, incluso si queda en L.
+    return (
+        turf.union(
+            turf.featureCollection(poligonos)
+        ) ??
+        turf.multiPolygon(
+            poligonos.map(x => x.geometry.coordinates)
+        )
+    );
+
+  } catch (error) {
+    console.warn(
+        'No fue posible unir visualmente el polígono:',
+        error
+    );
+
+    return turf.multiPolygon(
+        poligonos.map(x => x.geometry.coordinates)
+    );
+  }
+}
+
+// --------------------------------------------------
+// COMPROBAR SOLAPES
+// --------------------------------------------------
+
+function comprobarSolapes(
+    puestos: Puesto[]
+): boolean {
+  const todas = puestos.flatMap(piezas);
+
+  for (let i = 0; i < todas.length; i++) {
+    for (let j = i + 1; j < todas.length; j++) {
+      if (
+          todas[i].carril === todas[j].carril &&
+          Math.min(
+              todas[i].hasta,
+              todas[j].hasta
+          ) -
+          Math.max(
+              todas[i].desde,
+              todas[j].desde
+          ) > TOL
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 // --------------------------------------------------
@@ -340,20 +687,22 @@ function App() {
           inicial.cuadras[0]?.id ?? null
       );
 
-  const [puestoId, setPuestoId] =
-      useState<string | null>(null);
+  // Sustituye la selección individual anterior.
+  const [seleccionados, setSeleccionados] =
+      useState<string[]>([]);
+
+  // Útil para móviles sin teclado físico.
+  const [seleccionMultiple, setSeleccionMultiple] =
+      useState(false);
 
   const [listo, setListo] =
       useState(false);
 
   const [mensaje, setMensaje] = useState(
-      'Dibuja el perímetro del tianguis para comenzar.'
+      'Dibuja un perímetro o selecciona una cuadra.'
   );
 
-  // -------------------------------------------
-  // DIBUJO
-  // -------------------------------------------
-
+  // Dibujo
   const [modo, setModo] =
       useState<ModoDibujo>('ninguno');
 
@@ -365,12 +714,11 @@ function App() {
     setPerimetroPendiente
   ] = useState<Coordenada[] | null>(null);
 
-  // -------------------------------------------
-  // FORMULARIO
-  // -------------------------------------------
-
-  const [formularioAbierto, setFormularioAbierto] =
-      useState(false);
+  // Formulario
+  const [
+    formularioAbierto,
+    setFormularioAbierto
+  ] = useState(false);
 
   const [form, setForm] = useState({
     nombre: '',
@@ -380,19 +728,12 @@ function App() {
     cierre: '16:00'
   });
 
-  // -------------------------------------------
-  // CÁMARA Y CALLES
-  // -------------------------------------------
+  // Cámara
+  const [pitch, setPitch] = useState(40);
+  const [bearing, setBearing] = useState(-20);
+  const [zoom, setZoom] = useState(17);
 
-  const [pitch, setPitch] =
-      useState(40);
-
-  const [bearing, setBearing] =
-      useState(-20);
-
-  const [zoom, setZoom] =
-      useState(17);
-
+  // Calles
   const [anchoCalle, setAnchoCalle] =
       useState(1.75);
 
@@ -401,11 +742,8 @@ function App() {
     setZoomProporcional
   ] = useState(true);
 
-  // -------------------------------------------
-  // REFERENCIAS
-  // -------------------------------------------
-
-  const mapaContenedorRef =
+  // Referencias
+  const contenedorRef =
       useRef<HTMLDivElement>(null);
 
   const mapaRef =
@@ -420,7 +758,7 @@ function App() {
   const primerPuntoRef =
       useRef<Coordenada | null>(null);
 
-  const anchosOriginalesRef =
+  const originalesRef =
       useRef<Record<string, unknown>>({});
 
   const marcadoresRef =
@@ -429,39 +767,83 @@ function App() {
   const pinRef =
       useRef<Marker | null>(null);
 
-  const contadorCuadraRef = useRef(
+  const arrastreRef =
+      useRef<Arrastre | null>(null);
+
+  const ignorarClickRef =
+      useRef(false);
+
+  // Referencias para los eventos de MapLibre.
+  const proyectoRef = useRef(proyecto);
+  const anchoRef = useRef(anchoCalle);
+
+  const seleccionarRef =
+      useRef<
+          (
+              id: string,
+              cid: string,
+              aditivo: boolean
+          ) => void
+      >(() => {});
+
+  const seleccionMultipleRef =
+      useRef(seleccionMultiple);
+
+  useEffect(() => {
+    proyectoRef.current = proyecto;
+    anchoRef.current = anchoCalle;
+    seleccionMultipleRef.current = seleccionMultiple;
+
+  }, [
+    proyecto,
+    anchoCalle,
+    seleccionMultiple
+  ]);
+
+  const numeroCuadraRef = useRef(
       Math.max(
           0,
           ...inicial.cuadras.map(
-              c => Number(c.id.replace(/^C/, '')) || 0
+              c => Number(c.id.slice(1)) || 0
           )
       )
   );
 
-  const contadorPuestoRef = useRef(
+  const numeroPuestoRef = useRef(
       Math.max(
           0,
           ...inicial.cuadras.flatMap(
-              c => c.puestos.map(
-                  p => Number(p.id.replace(/^P/, '')) || 0
-              )
+              c => c.puestos.flatMap(p => [
+                Number(p.id.slice(1)) || 0,
+
+                ...piezas(p).map(
+                    x => Number(x.id.slice(1)) || 0
+                )
+              ])
           )
       )
   );
-
-  // -------------------------------------------
-  // CUADRA Y PUESTO SELECCIONADOS
-  // -------------------------------------------
 
   const cuadraActual =
       proyecto.cuadras.find(
           c => c.id === cuadraId
       ) ?? null;
 
-  const puestoActual =
-      cuadraActual?.puestos.find(
-          p => p.id === puestoId
-      ) ?? null;
+  const puestosElegidos =
+      cuadraActual?.puestos.filter(
+          p => seleccionados.includes(p.id)
+      ) ?? [];
+
+  const comprobacion = cuadraActual
+      ? validarFusion(
+          cuadraActual,
+          seleccionados
+      )
+      : {
+        valido: false,
+        razon: '',
+        partes: [] as Parte[]
+      };
 
   const totalPuestos =
       proyecto.cuadras.reduce(
@@ -469,21 +851,59 @@ function App() {
           0
       );
 
+  // ------------------------------------------------
+  // SELECCIÓN CON CTRL / COMMAND
+  // ------------------------------------------------
+
+  useEffect(() => {
+    seleccionarRef.current = (
+        id,
+        cid,
+        aditivo
+    ) => {
+      const mismaCuadra = cid === cuadraId;
+
+      setCuadraId(cid);
+
+      setSeleccionados(prev => {
+        // Clic normal: reemplazar selección.
+        if (!aditivo || !mismaCuadra) {
+          return [id];
+        }
+
+        // Ctrl/Cmd + clic: alternar el puesto.
+        if (prev.includes(id)) {
+          return prev.filter(x => x !== id);
+        }
+
+        return [...prev, id];
+      });
+    };
+
+  }, [cuadraId]);
+
+  // ------------------------------------------------
+  // ACTUALIZAR CUADRA
+  // ------------------------------------------------
+
   function actualizarCuadra(
       id: string,
       editar: (c: Cuadra) => Cuadra
   ) {
     setProyecto(p => ({
       ...p,
+
       cuadras: p.cuadras.map(
-          c => c.id === id ? editar(c) : c
+          c => c.id === id
+              ? editar(c)
+              : c
       )
     }));
   }
 
-  // -------------------------------------------
-  // PERSISTENCIA LOCAL
-  // -------------------------------------------
+  // ------------------------------------------------
+  // GUARDADO AUTOMÁTICO
+  // ------------------------------------------------
 
   useEffect(() => {
     try {
@@ -491,30 +911,172 @@ function App() {
           ALMACEN,
           JSON.stringify(proyecto)
       );
+
     } catch (e) {
       console.warn(
-          'No se pudo guardar el proyecto local:',
+          'No se pudo guardar:',
           e
       );
     }
   }, [proyecto]);
 
-  // -------------------------------------------
-  // INICIALIZAR MAPA
-  // -------------------------------------------
+  // ------------------------------------------------
+  // REDIMENSIONAR DIVISIONES
+  // ------------------------------------------------
+
+  function moverDivision(
+      div: Arrastre,
+      lngLat: Coordenada
+  ) {
+    const c =
+        proyectoRef.current.cuadras.find(
+            x => x.id === div.cuadraId
+        );
+
+    if (!c) return;
+
+    const g = obtenerGuias(
+        c,
+        anchoRef.current
+    );
+
+    const eje: Linea = [
+      puntoMedio(
+          seccion(
+              g,
+              0,
+              c.anchoPerimetral,
+              c.anchoCentral
+          )[div.carril]
+      ),
+
+      puntoMedio(
+          seccion(
+              g,
+              1,
+              c.anchoPerimetral,
+              c.anchoCentral
+          )[div.carril]
+      )
+    ];
+
+    const linea = turf.lineString(eje);
+
+    const largo = turf.length(
+        linea,
+        { units: 'meters' }
+    );
+
+    if (largo < 0.001) return;
+
+    const cercano = turf.nearestPointOnLine(
+        linea,
+        turf.point(lngLat),
+        { units: 'meters' }
+    );
+
+    const f = Math.max(
+        0,
+        Math.min(
+            1,
+            (cercano.properties.location ?? 0) / largo
+        )
+    );
+
+    actualizarCuadra(
+        div.cuadraId,
+        actual => {
+          const a = actual.puestos.find(
+              p => p.id === div.anteriorId
+          );
+
+          const b = actual.puestos.find(
+              p => p.id === div.siguienteId
+          );
+
+          // Para editar las divisiones internas
+          // de un fusionado, primero se separa.
+          if (
+              !a ||
+              !b ||
+              a.partes ||
+              b.partes ||
+              a.carril !== b.carril ||
+              Math.abs(a.hasta - b.desde) > TOL
+          ) {
+            return actual;
+          }
+
+          const min = minimo(actual);
+
+          if (
+              a.desde + min >
+              b.hasta - min
+          ) {
+            return actual;
+          }
+
+          const limite = Math.max(
+              a.desde + min,
+              Math.min(
+                  b.hasta - min,
+                  f
+              )
+          );
+
+          if (
+              Math.abs(limite - a.hasta) < TOL
+          ) {
+            return actual;
+          }
+
+          const nuevos = actual.puestos.map(
+              p => {
+                if (p.id === a.id) {
+                  return {
+                    ...p,
+                    hasta: limite
+                  };
+                }
+
+                if (p.id === b.id) {
+                  return {
+                    ...p,
+                    desde: limite
+                  };
+                }
+
+                return p;
+              }
+          );
+
+          return comprobarSolapes(nuevos)
+              ? actual
+              : {
+                ...actual,
+                puestos: nuevos
+              };
+        }
+    );
+  }
+
+  // ------------------------------------------------
+  // INICIALIZAR MAPLIBRE
+  // ------------------------------------------------
 
   useEffect(() => {
-    if (!mapaContenedorRef.current) {
-      return;
-    }
+    if (!contenedorRef.current) return;
 
     const mapa = new MapLibreMap({
-      container: mapaContenedorRef.current,
+      container: contenedorRef.current,
 
       style:
           'https://tiles.openfreemap.org/styles/liberty',
 
-      center: [-103.3333, 20.7047],
+      center: [
+        -103.3333,
+        20.7047
+      ],
 
       zoom: 17,
       pitch: 40,
@@ -529,7 +1091,6 @@ function App() {
         'top-right'
     );
 
-    // Cierre del perímetro mediante botón.
     mapa.doubleClickZoom.disable();
 
     const observer = new ResizeObserver(
@@ -537,7 +1098,7 @@ function App() {
     );
 
     observer.observe(
-        mapaContenedorRef.current
+        contenedorRef.current
     );
 
     mapa.on('zoomend', () => {
@@ -547,39 +1108,44 @@ function App() {
     });
 
     mapa.on('load', () => {
-      const anteriores:
+      const originales:
           Record<string, unknown> = {};
 
-      // Guardar estilos originales de calles.
-      for (const id of Object.keys(ANCHOS_Z17)) {
-        if (mapa.getLayer(id)?.type !== 'line') {
+      for (
+          const id of Object.keys(ANCHOS_Z17)
+          ) {
+        if (
+            mapa.getLayer(id)?.type !== 'line'
+        ) {
           continue;
         }
 
-        const valor = mapa.getPaintProperty(
+        const v = mapa.getPaintProperty(
             id,
             'line-width'
         );
 
-        if (valor !== undefined) {
-          anteriores[id] = valor;
+        if (v !== undefined) {
+          originales[id] = v;
         }
       }
 
-      anchosOriginalesRef.current =
-          anteriores;
+      originalesRef.current = originales;
 
       // ---------------------------------------
       // FUENTES GEOJSON
       // ---------------------------------------
 
-      for (const id of [
+      for (
+          const id of [
         'mancha',
         'borrador',
         'borrador-puntos',
         'guias',
-        'puestos'
-      ]) {
+        'puestos',
+        'divisiones'
+      ]
+          ) {
         mapa.addSource(id, {
           type: 'geojson',
           data: turf.featureCollection([])
@@ -635,7 +1201,7 @@ function App() {
       });
 
       // ---------------------------------------
-      // DIBUJO PROVISIONAL DEL PERÍMETRO
+      // PERÍMETRO EN CONSTRUCCIÓN
       // ---------------------------------------
 
       mapa.addLayer({
@@ -664,7 +1230,7 @@ function App() {
       });
 
       // ---------------------------------------
-      // GUÍAS DE TODAS LAS CUADRAS
+      // GUÍAS DE CUADRAS
       // ---------------------------------------
 
       mapa.addLayer({
@@ -694,7 +1260,7 @@ function App() {
       });
 
       // ---------------------------------------
-      // TODOS LOS PUESTOS
+      // PUESTOS
       // ---------------------------------------
 
       mapa.addLayer({
@@ -719,72 +1285,188 @@ function App() {
         }
       });
 
+      // ---------------------------------------
+      // SELECCIÓN MÚLTIPLE
+      // ---------------------------------------
+
       mapa.addLayer({
-        id: 'puesto-seleccionado',
+        id: 'puestos-seleccionados',
         type: 'line',
         source: 'puestos',
 
         filter: [
-          '==',
+          'in',
           ['get', 'id'],
-          ''
+          ['literal', []]
         ],
 
         paint: {
-          'line-color': '#222222',
-          'line-width': 3
+          'line-color': '#102C48',
+          'line-width': 4,
+          'line-opacity': 1
         }
       });
 
       // ---------------------------------------
-      // SELECCIONAR PUESTOS EN EL MAPA
+      // DIVISIONES ENTRE PUESTOS
+      // ---------------------------------------
+
+      mapa.addLayer({
+        id: 'divisiones-visibles',
+        type: 'line',
+        source: 'divisiones',
+
+        paint: {
+          'line-color': '#FFFFFF',
+          'line-width': 1.5
+        }
+      });
+
+      mapa.addLayer({
+        id: 'division-resaltada',
+        type: 'line',
+        source: 'divisiones',
+
+        filter: [
+          '==',
+          ['get', 'clave'],
+          ''
+        ],
+
+        paint: {
+          'line-color': '#173E57',
+          'line-width': 3.5,
+          'line-opacity': 0.9
+        }
+      });
+
+      mapa.addLayer({
+        id: 'divisiones-hitbox',
+        type: 'line',
+        source: 'divisiones',
+
+        paint: {
+          'line-color': '#FFFFFF',
+          'line-width': 16,
+          'line-opacity': 0.012
+        }
+      });
+
+      // ---------------------------------------
+      // CLIC SOBRE UN PUESTO
       // ---------------------------------------
 
       mapa.on(
           'click',
           'puestos-relleno',
           e => {
-            if (modoRef.current !== 'ninguno') {
+            if (
+                modoRef.current !== 'ninguno' ||
+                arrastreRef.current ||
+                ignorarClickRef.current
+            ) {
               return;
             }
 
-            const props =
+            const p =
                 e.features?.[0]?.properties;
 
             if (
-                typeof props?.cuadraId === 'string' &&
-                typeof props?.id === 'string'
+                typeof p?.cuadraId === 'string' &&
+                typeof p?.id === 'string'
             ) {
-              setCuadraId(props.cuadraId);
-              setPuestoId(props.id);
+              // Teclas modificadoras nativas.
+              const aditivo =
+                  e.originalEvent.ctrlKey ||
+                  e.originalEvent.metaKey ||
+                  seleccionMultipleRef.current;
+
+              seleccionarRef.current(
+                  p.id,
+                  p.cuadraId,
+                  aditivo
+              );
             }
           }
       );
 
-      // Seleccionar una cuadra tocando sus guías.
+      // ---------------------------------------
+      // CLIC SOBRE GUÍAS
+      // ---------------------------------------
+
       mapa.on(
           'click',
           'guias-lineas',
           e => {
-            if (modoRef.current !== 'ninguno') {
+            if (
+                modoRef.current !== 'ninguno' ||
+                arrastreRef.current ||
+                ignorarClickRef.current
+            ) {
               return;
             }
+
+            const sobrePuesto =
+                mapa.queryRenderedFeatures(
+                    e.point,
+                    {
+                      layers: ['puestos-relleno']
+                    }
+                );
+
+            if (sobrePuesto.length) return;
 
             const id =
                 e.features?.[0]?.properties?.cuadraId;
 
             if (typeof id === 'string') {
               setCuadraId(id);
-              setPuestoId(null);
+              setSeleccionados([]);
             }
           }
       );
+
+      // ---------------------------------------
+      // CLIC EN ESPACIO VACÍO
+      // ---------------------------------------
+
+      mapa.on('click', e => {
+        if (
+            modoRef.current !== 'ninguno' ||
+            arrastreRef.current ||
+            ignorarClickRef.current
+        ) {
+          return;
+        }
+
+        const encontrados =
+            mapa.queryRenderedFeatures(
+                e.point,
+                {
+                  layers: [
+                    'puestos-relleno',
+                    'guias-lineas'
+                  ]
+                }
+            );
+
+        if (!encontrados.length) {
+          setSeleccionados([]);
+        }
+      });
+
+      // ---------------------------------------
+      // CURSOR SOBRE PUESTOS
+      // ---------------------------------------
 
       mapa.on(
           'mouseenter',
           'puestos-relleno',
           () => {
-            if (modoRef.current === 'ninguno') {
+            if (
+                modoRef.current === 'ninguno' &&
+                !arrastreRef.current
+            ) {
               mapa.getCanvas().style.cursor =
                   'pointer';
             }
@@ -795,6 +1477,64 @@ function App() {
           'mouseleave',
           'puestos-relleno',
           () => {
+            if (!arrastreRef.current) {
+              mapa.getCanvas().style.cursor =
+                  modoRef.current === 'ninguno'
+                      ? ''
+                      : 'crosshair';
+            }
+          }
+      );
+
+      // ---------------------------------------
+      // HOVER SOBRE DIVISIONES
+      // ---------------------------------------
+
+      mapa.on(
+          'mousemove',
+          'divisiones-hitbox',
+          e => {
+            if (
+                modoRef.current !== 'ninguno' ||
+                arrastreRef.current
+            ) {
+              return;
+            }
+
+            const clave =
+                e.features?.[0]?.properties?.clave;
+
+            if (typeof clave === 'string') {
+              mapa.setFilter(
+                  'division-resaltada',
+                  [
+                    '==',
+                    ['get', 'clave'],
+                    clave
+                  ]
+              );
+
+              mapa.getCanvas().style.cursor =
+                  'col-resize';
+            }
+          }
+      );
+
+      mapa.on(
+          'mouseleave',
+          'divisiones-hitbox',
+          () => {
+            if (arrastreRef.current) return;
+
+            mapa.setFilter(
+                'division-resaltada',
+                [
+                  '==',
+                  ['get', 'clave'],
+                  ''
+                ]
+            );
+
             mapa.getCanvas().style.cursor =
                 modoRef.current === 'ninguno'
                     ? ''
@@ -802,21 +1542,160 @@ function App() {
           }
       );
 
-      // Si ya existía un tianguis guardado,
-      // ubicar la cámara en él.
+      // ---------------------------------------
+      // COMENZAR ARRASTRE
+      // ---------------------------------------
+
+      const empezar = (
+          props:
+              Record<string, unknown> | undefined
+      ) => {
+        if (
+            modoRef.current !== 'ninguno' ||
+            !props
+        ) {
+          return false;
+        }
+
+        if (
+            typeof props.cuadraId !== 'string' ||
+            typeof props.anteriorId !== 'string' ||
+            typeof props.siguienteId !== 'string' ||
+            typeof props.carril !== 'string'
+        ) {
+          return false;
+        }
+
+        arrastreRef.current = {
+          cuadraId: props.cuadraId,
+          anteriorId: props.anteriorId,
+          siguienteId: props.siguienteId,
+          carril: props.carril as CarrilBase
+        };
+
+        ignorarClickRef.current = true;
+
+        mapa.dragPan.disable();
+
+        mapa.getCanvas().style.cursor =
+            'col-resize';
+
+        return true;
+      };
+
+      // ---------------------------------------
+      // TERMINAR ARRASTRE
+      // ---------------------------------------
+
+      const terminar = () => {
+        if (!arrastreRef.current) return;
+
+        arrastreRef.current = null;
+
+        mapa.dragPan.enable();
+
+        mapa.getCanvas().style.cursor = '';
+
+        mapa.setFilter(
+            'division-resaltada',
+            [
+              '==',
+              ['get', 'clave'],
+              ''
+            ]
+        );
+
+        // Un arrastre no siempre genera un clic.
+        // Evitamos bloquear el siguiente clic normal.
+        window.setTimeout(
+            () => {
+              ignorarClickRef.current = false;
+            },
+            150
+        );
+      };
+
+      mapa.on(
+          'mousedown',
+          'divisiones-hitbox',
+          e => {
+            if (
+                empezar(
+                    e.features?.[0]?.properties as
+                        Record<string, unknown> | undefined
+                )
+            ) {
+              e.preventDefault();
+            }
+          }
+      );
+
+      mapa.on(
+          'touchstart',
+          'divisiones-hitbox',
+          e => {
+            if (
+                e.points.length === 1 &&
+                empezar(
+                    e.features?.[0]?.properties as
+                        Record<string, unknown> | undefined
+                )
+            ) {
+              e.preventDefault();
+            }
+          }
+      );
+
+      mapa.on('mousemove', e => {
+        if (arrastreRef.current) {
+          moverDivision(
+              arrastreRef.current,
+              [
+                e.lngLat.lng,
+                e.lngLat.lat
+              ]
+          );
+        }
+      });
+
+      mapa.on('touchmove', e => {
+        if (
+            arrastreRef.current &&
+            e.points.length === 1
+        ) {
+          moverDivision(
+              arrastreRef.current,
+              [
+                e.lngLat.lng,
+                e.lngLat.lat
+              ]
+          );
+        }
+      });
+
+      mapa.on('mouseup', terminar);
+      mapa.on('touchend', terminar);
+      mapa.on('touchcancel', terminar);
+      mapa.on('mouseout', terminar);
+
+      // ---------------------------------------
+      // CENTRAR EN TIANGUIS GUARDADO
+      // ---------------------------------------
+
+      const guardado = cargarProyecto();
+
       if (
-          inicial.tianguis?.vertices?.length >= 3
+          guardado.tianguis?.vertices.length &&
+          guardado.tianguis.vertices.length >= 3
       ) {
-        const caja = turf.bbox(
-            poligonoDe(
-                inicial.tianguis.vertices
-            )
+        const b = turf.bbox(
+            poligono(guardado.tianguis.vertices)
         );
 
         mapa.fitBounds(
             [
-              [caja[0], caja[1]],
-              [caja[2], caja[3]]
+              [b[0], b[1]],
+              [b[2], b[3]]
             ],
             {
               padding: 80,
@@ -829,73 +1708,78 @@ function App() {
     });
 
     // ---------------------------------------
-    // DIBUJO SOBRE EL MAPA
+    // DIBUJO DE PERÍMETRO Y CUADRAS
     // ---------------------------------------
 
     mapa.on('click', e => {
-      const punto: Coordenada = [
+      if (ignorarClickRef.current) {
+        ignorarClickRef.current = false;
+        return;
+      }
+
+      const p: Coordenada = [
         e.lngLat.lng,
         e.lngLat.lat
       ];
 
-      // Dibujar perímetro.
       if (modoRef.current === 'perimetro') {
         const nuevos = [
           ...verticesRef.current,
-          punto
+          p
         ];
 
         verticesRef.current = nuevos;
         setVertices(nuevos);
 
         setMensaje(
-            `${nuevos.length} vértices. Marca el contorno y pulsa «Cerrar perímetro».`
+            `${nuevos.length} vértices. ` +
+            'Pulsa «Cerrar perímetro» al terminar.'
         );
       }
 
-      // Dibujar una cuadra.
       else if (modoRef.current === 'cuadra') {
         if (!primerPuntoRef.current) {
-          primerPuntoRef.current = punto;
+          primerPuntoRef.current = p;
 
           setMensaje(
-              'Primer extremo marcado. Haz clic en la otra esquina.'
+              'Marca la esquina final de la cuadra.'
           );
 
           return;
         }
 
-        const primero =
+        const inicio =
             primerPuntoRef.current;
 
         const distancia = turf.distance(
-            turf.point(primero),
-            turf.point(punto),
+            turf.point(inicio),
+            turf.point(p),
             { units: 'meters' }
         );
 
         if (distancia < 10) {
           setMensaje(
-              'El tramo debe medir al menos 10 metros.'
+              'La cuadra debe medir al menos 10 metros.'
           );
+
           return;
         }
 
-        const nuevaId =
-            `C${++contadorCuadraRef.current}`;
+        const id =
+            `C${++numeroCuadraRef.current}`;
 
-        setProyecto(actual => ({
-          ...actual,
+        setProyecto(anterior => ({
+          ...anterior,
 
           cuadras: [
-            ...actual.cuadras,
+            ...anterior.cuadras,
 
             {
-              id: nuevaId,
+              id,
 
               tramo: {
-                inicio: primero,
-                fin: punto
+                inicio,
+                fin: p
               },
 
               tipoCalle: 'local',
@@ -903,33 +1787,31 @@ function App() {
               anchoPerimetral: 2,
               anchoCentral: 1.1,
               guiasManuales: null,
+              modoCentral: 'doble',
               puestos: []
             }
           ]
         }));
 
-        setCuadraId(nuevaId);
-        setPuestoId(null);
+        setCuadraId(id);
+        setSeleccionados([]);
 
         primerPuntoRef.current = null;
-        modoRef.current = 'ninguno';
 
+        modoRef.current = 'ninguno';
         setModo('ninguno');
 
-        mapa.getCanvas().style.cursor =
-            '';
+        mapa.getCanvas().style.cursor = '';
 
         setMensaje(
-            `Cuadra ${nuevaId} creada. Las anteriores se conservaron.`
+            `Cuadra ${id} creada; ` +
+            'las demás se conservaron.'
         );
       }
     });
 
     mapa.on('error', e => {
-      console.error(
-          'MapLibre:',
-          e.error
-      );
+      console.error('MapLibre:', e.error);
     });
 
     return () => {
@@ -946,47 +1828,44 @@ function App() {
     };
   }, []);
 
-  // -------------------------------------------
+  // ------------------------------------------------
   // CÁMARA
-  // -------------------------------------------
+  // ------------------------------------------------
 
   useEffect(() => {
-    if (!listo) {
-      return;
+    if (listo) {
+      mapaRef.current?.setPitch(pitch);
+      mapaRef.current?.setBearing(bearing);
     }
-
-    mapaRef.current?.setPitch(pitch);
-    mapaRef.current?.setBearing(bearing);
 
   }, [
+    listo,
     pitch,
-    bearing,
-    listo
+    bearing
   ]);
 
-  // -------------------------------------------
+  // ------------------------------------------------
   // ZOOM PROPORCIONAL
-  // -------------------------------------------
+  // ------------------------------------------------
 
   useEffect(() => {
-    const mapa = mapaRef.current;
+    const m = mapaRef.current;
 
-    if (!listo || !mapa) {
-      return;
-    }
+    if (!listo || !m) return;
 
     for (
-        const [id, base]
-        of Object.entries(ANCHOS_Z17)
+        const [id, base] of Object.entries(
+        ANCHOS_Z17
+    )
         ) {
       if (
-          !mapa.getLayer(id) ||
-          !(id in anchosOriginalesRef.current)
+          !m.getLayer(id) ||
+          !(id in originalesRef.current)
       ) {
         continue;
       }
 
-      mapa.setPaintProperty(
+      m.setPaintProperty(
           id,
           'line-width',
 
@@ -1001,7 +1880,8 @@ function App() {
                 20, base * anchoCalle * 8,
                 22, base * anchoCalle * 32
               ]
-              : anchosOriginalesRef.current[id]
+
+              : originalesRef.current[id]
       );
     }
 
@@ -1011,68 +1891,60 @@ function App() {
     zoomProporcional
   ]);
 
-  // -------------------------------------------
+  // ------------------------------------------------
   // ACTUALIZAR TODAS LAS GEOMETRÍAS
-  // -------------------------------------------
+  // ------------------------------------------------
 
   useEffect(() => {
     const mapa = mapaRef.current;
 
-    if (!listo || !mapa) {
-      return;
-    }
+    if (!listo || !mapa) return;
 
     const poner = (
         id: string,
-        datos: Parameters<
+        data: Parameters<
             GeoJSONSource['setData']
         >[0]
     ) => {
-      const fuente = mapa.getSource(
+      const src = mapa.getSource(
           id
       ) as GeoJSONSource | undefined;
 
-      if (fuente) {
-        void fuente.setData(datos);
+      if (src) {
+        void src.setData(data);
       }
     };
 
     // ---------------------------------------
-    // PERÍMETRO Y MANCHA
+    // MANCHA
     // ---------------------------------------
 
-    const verticesMancha =
+    const v =
         perimetroPendiente ??
         proyecto.tianguis?.vertices;
 
     poner(
         'mancha',
 
-        verticesMancha &&
-        verticesMancha.length >= 3
-
+        v && v.length >= 3
             ? turf.featureCollection([
-              poligonoDe(verticesMancha)
+              poligono(v)
             ])
-
             : turf.featureCollection([])
     );
 
     // ---------------------------------------
-    // PERÍMETRO EN PROCESO DE DIBUJO
+    // BORRADOR
     // ---------------------------------------
-
-    const temporales = [];
-
-    if (vertices.length >= 2) {
-      temporales.push(
-          turf.lineString(vertices)
-      );
-    }
 
     poner(
         'borrador',
-        turf.featureCollection(temporales)
+
+        vertices.length >= 2
+            ? turf.featureCollection([
+              turf.lineString(vertices)
+            ])
+            : turf.featureCollection([])
     );
 
     poner(
@@ -1088,51 +1960,51 @@ function App() {
     // GUÍAS DE TODAS LAS CUADRAS
     // ---------------------------------------
 
-    const guiasGeo =
+    const guias =
         proyecto.cuadras.flatMap(c => {
           const g = obtenerGuias(
               c,
               anchoCalle
           );
 
-          const centro0 = interpolar(
-              [g.a[0], g.b[0]],
-              0.5
-          );
-
-          const centro1 = interpolar(
-              [g.a[1], g.b[1]],
-              0.5
-          );
-
-          const seleccionada =
-              c.id === cuadraId;
+          const props = {
+            cuadraId: c.id,
+            seleccionada: c.id === cuadraId
+          };
 
           return [
             turf.lineString(
                 g.a,
                 {
-                  cuadraId: c.id,
-                  color: '#149D70',
-                  seleccionada
+                  ...props,
+                  color: '#149D70'
                 }
             ),
 
             turf.lineString(
                 g.b,
                 {
-                  cuadraId: c.id,
-                  color: '#D28B27',
-                  seleccionada
+                  ...props,
+                  color: '#D28B27'
                 }
             ),
 
             turf.lineString(
-                [centro0, centro1],
+                [
+                  puntoMedio([
+                    g.a[0],
+                    g.b[0]
+                  ]),
+
+                  puntoMedio([
+                    g.a[1],
+                    g.b[1]
+                  ])
+                ],
+
                 {
-                  cuadraId: c.id,
-                  color: '#62718A',
-                  seleccionada
+                  ...props,
+                  color: '#62718A'
                 }
             )
           ];
@@ -1140,14 +2012,14 @@ function App() {
 
     poner(
         'guias',
-        turf.featureCollection(guiasGeo)
+        turf.featureCollection(guias)
     );
 
     // ---------------------------------------
-    // PUESTOS DE TODAS LAS CUADRAS
+    // TODOS LOS PUESTOS
     // ---------------------------------------
 
-    const puestosGeo =
+    const figuras =
         proyecto.cuadras.flatMap(c => {
           const g = obtenerGuias(
               c,
@@ -1155,45 +2027,113 @@ function App() {
           );
 
           return c.puestos.map(p => {
-            const principio = seccion(
+            const figura = figuraPuesto(
+                c,
                 g,
-                p.desde,
-                c.anchoPerimetral,
-                c.anchoCentral
-            )[p.carril];
-
-            const final = seccion(
-                g,
-                p.hasta,
-                c.anchoPerimetral,
-                c.anchoCentral
-            )[p.carril];
-
-            const color = CARRILES.find(
-                carril => carril.id === p.carril
-            )!.color;
-
-            return turf.polygon(
-                [[
-                  principio[0],
-                  final[0],
-                  final[1],
-                  principio[1],
-                  principio[0]
-                ]],
-                {
-                  id: p.id,
-                  cuadraId: c.id,
-                  carril: p.carril,
-                  color
-                }
+                p
             );
+
+            figura.properties = {
+              id: p.id,
+              cuadraId: c.id,
+              carril: p.carril,
+              color: COLORES[p.carril]
+            };
+
+            return figura;
           });
         });
 
     poner(
         'puestos',
-        turf.featureCollection(puestosGeo)
+        turf.featureCollection(figuras)
+    );
+
+    // ---------------------------------------
+    // DIVISIONES EDITABLES
+    // ---------------------------------------
+
+    // Solamente se editan las divisiones
+    // entre puestos simples de la misma fila.
+    //
+    // Los fusionados se pueden separar primero.
+
+    const divisiones =
+        proyecto.cuadras.flatMap(c => {
+          if (
+              c.id !== cuadraId ||
+              modo !== 'ninguno'
+          ) {
+            return [];
+          }
+
+          const g = obtenerGuias(
+              c,
+              anchoCalle
+          );
+
+          return carrilesDe(c).flatMap(
+              carril => {
+                const orden = c.puestos
+                    .filter(
+                        p =>
+                            p.carril === carril &&
+                            !p.partes
+                    )
+                    .sort(
+                        (a, b) =>
+                            a.desde - b.desde
+                    );
+
+                const resultado = [];
+
+                for (
+                    let i = 0;
+                    i < orden.length - 1;
+                    i++
+                ) {
+                  const a = orden[i];
+                  const b = orden[i + 1];
+
+                  if (
+                      Math.abs(
+                          a.hasta - b.desde
+                      ) > TOL
+                  ) {
+                    continue;
+                  }
+
+                  const extremos = seccion(
+                      g,
+                      a.hasta,
+                      c.anchoPerimetral,
+                      c.anchoCentral
+                  )[carril];
+
+                  resultado.push(
+                      turf.lineString(
+                          extremos,
+                          {
+                            clave:
+                                `${c.id}|${a.id}|${b.id}`,
+
+                            cuadraId: c.id,
+                            anteriorId: a.id,
+                            siguienteId: b.id,
+                            carril
+                          }
+                      )
+                  );
+                }
+
+                return resultado;
+              }
+          );
+        });
+
+    poner(
+        'divisiones',
+        turf.featureCollection(divisiones)
     );
 
   }, [
@@ -1202,71 +2142,72 @@ function App() {
     cuadraId,
     anchoCalle,
     vertices,
-    perimetroPendiente
+    perimetroPendiente,
+    modo
   ]);
 
-  // -------------------------------------------
-  // RESALTAR PUESTO SELECCIONADO
-  // -------------------------------------------
+  // ------------------------------------------------
+  // RESALTAR TODOS LOS PUESTOS SELECCIONADOS
+  // ------------------------------------------------
 
   useEffect(() => {
-    const mapa = mapaRef.current;
+    const m = mapaRef.current;
 
     if (
-        !listo ||
-        !mapa?.getLayer('puesto-seleccionado')
+        listo &&
+        m?.getLayer('puestos-seleccionados')
     ) {
-      return;
+      m.setFilter(
+          'puestos-seleccionados',
+          [
+            'in',
+            ['get', 'id'],
+            ['literal', seleccionados]
+          ]
+      );
     }
-
-    mapa.setFilter(
-        'puesto-seleccionado',
-        [
-          '==',
-          ['get', 'id'],
-          puestoId ?? ''
-        ]
-    );
 
   }, [
     listo,
-    puestoId
+    seleccionados
   ]);
 
-  // -------------------------------------------
+  // ------------------------------------------------
   // PIN DEL TIANGUIS
-  // -------------------------------------------
+  // ------------------------------------------------
 
   useEffect(() => {
     pinRef.current?.remove();
     pinRef.current = null;
 
-    const mapa = mapaRef.current;
+    const m = mapaRef.current;
     const t = proyecto.tianguis;
 
     if (
         !listo ||
-        !mapa ||
+        !m ||
         !t ||
         t.vertices.length < 3
     ) {
       return;
     }
 
-    const ubicacion = turf.pointOnFeature(
-        poligonoDe(t.vertices)
-    ).geometry.coordinates;
+    const p = coord(
+        turf.pointOnFeature(
+            poligono(t.vertices)
+        ).geometry.coordinates
+    );
 
-    const marker = new Marker({
+    const pin = new Marker({
       color: '#287FC0'
     })
-        .setLngLat(coordenada(ubicacion))
-        .addTo(mapa);
+        .setLngLat(p)
+        .addTo(m);
 
-    marker.getElement().style.cursor =
+    pin.getElement().style.cursor =
         'pointer';
 
-    marker.getElement().addEventListener(
+    pin.getElement().addEventListener(
         'click',
         e => {
           e.stopPropagation();
@@ -1283,7 +2224,8 @@ function App() {
               document.createElement('p');
 
           datos.textContent =
-              `${t.dias.join(', ')} · ${t.apertura}–${t.cierre}`;
+              `${t.dias.join(', ')} · ` +
+              `${t.apertura}–${t.cierre}`;
 
           contenido.append(
               titulo,
@@ -1293,18 +2235,16 @@ function App() {
           new Popup({
             offset: 25
           })
-              .setLngLat(
-                  coordenada(ubicacion)
-              )
+              .setLngLat(p)
               .setDOMContent(contenido)
-              .addTo(mapa);
+              .addTo(m);
         }
     );
 
-    pinRef.current = marker;
+    pinRef.current = pin;
 
     return () => {
-      marker.remove();
+      pin.remove();
     };
 
   }, [
@@ -1312,9 +2252,383 @@ function App() {
     proyecto.tianguis
   ]);
 
-  // -------------------------------------------
-  // GUÍAS ARRASTRABLES DE LA CUADRA ACTUAL
-  // -------------------------------------------
+  // ------------------------------------------------
+  // AGREGAR PUESTO
+  // ------------------------------------------------
+
+  function agregarPuesto(
+      id: string,
+      carril: CarrilBase
+  ) {
+    actualizarCuadra(
+        id,
+        c => {
+          const ocupados = c.puestos
+              .flatMap(
+                  p => piezasOcupando(p, carril)
+              )
+              .sort(
+                  (a, b) => a.desde - b.desde
+              );
+
+          const propios = c.puestos.filter(
+              p =>
+                  p.carril === carril &&
+                  !p.partes
+          );
+
+          const min = minimo(c);
+
+          const crear = (
+              desde: number,
+              hasta: number
+          ): Puesto => ({
+            id: `P${++numeroPuestoRef.current}`,
+            carril,
+            desde,
+            hasta
+          });
+
+          if (!ocupados.length) {
+            return {
+              ...c,
+              puestos: [
+                ...c.puestos,
+                crear(0, 1)
+              ]
+            };
+          }
+
+          // Buscar huecos.
+          const huecos: {
+            desde: number;
+            hasta: number;
+          }[] = [];
+
+          let cursor = 0;
+
+          for (const p of ocupados) {
+            if (
+                p.desde - cursor >= min
+            ) {
+              huecos.push({
+                desde: cursor,
+                hasta: p.desde
+              });
+            }
+
+            cursor = Math.max(
+                cursor,
+                p.hasta
+            );
+          }
+
+          if (1 - cursor >= min) {
+            huecos.push({
+              desde: cursor,
+              hasta: 1
+            });
+          }
+
+          // Usar espacio libre sin mover otros.
+          if (huecos.length) {
+            const h = huecos.reduce(
+                (a, b) =>
+                    b.hasta - b.desde >
+                    a.hasta - a.desde
+                        ? b
+                        : a
+            );
+
+            return {
+              ...c,
+              puestos: [
+                ...c.puestos,
+                crear(
+                    h.desde,
+                    h.hasta
+                )
+              ]
+            };
+          }
+
+          // Si solo existen fusionados,
+          // no dividirlos automáticamente.
+          if (!propios.length) {
+            return c;
+          }
+
+          const mayor = propios.reduce(
+              (a, b) =>
+                  b.hasta - b.desde >
+                  a.hasta - a.desde
+                      ? b
+                      : a
+          );
+
+          if (
+              mayor.hasta - mayor.desde <
+              min * 2
+          ) {
+            return c;
+          }
+
+          const mitad =
+              (mayor.desde + mayor.hasta) / 2;
+
+          return {
+            ...c,
+
+            puestos: [
+              ...c.puestos.map(
+                  p =>
+                      p.id === mayor.id
+                          ? {
+                            ...p,
+                            hasta: mitad
+                          }
+                          : p
+              ),
+
+              crear(
+                  mitad,
+                  mayor.hasta
+              )
+            ]
+          };
+        }
+    );
+  }
+
+  // ------------------------------------------------
+  // ELIMINAR PUESTOS SELECCIONADOS
+  // ------------------------------------------------
+
+  function eliminarSeleccionados() {
+    if (
+        !cuadraActual ||
+        !seleccionados.length
+    ) {
+      return;
+    }
+
+    if (
+        seleccionados.length > 1 &&
+        !window.confirm(
+            `¿Eliminar los ${seleccionados.length} ` +
+            'puestos seleccionados?'
+        )
+    ) {
+      return;
+    }
+
+    actualizarCuadra(
+        cuadraActual.id,
+        c => ({
+          ...c,
+
+          puestos: c.puestos.filter(
+              p => !seleccionados.includes(p.id)
+          )
+        })
+    );
+
+    setSeleccionados([]);
+
+    setMensaje(
+        'Puestos eliminados. ' +
+        'Los huecos permanecen libres.'
+    );
+  }
+
+  // ------------------------------------------------
+  // CAMBIAR MODALIDAD CENTRAL
+  // ------------------------------------------------
+
+  function cambiarModoCentral(
+      nuevo: ModoCentral
+  ) {
+    if (
+        !cuadraActual ||
+        nuevo === cuadraActual.modoCentral
+    ) {
+      return;
+    }
+
+    const centrales =
+        cuadraActual.puestos.filter(
+            p => esCentral(p.carril)
+        );
+
+    if (
+        centrales.length &&
+        !window.confirm(
+            `Esta cuadra tiene ${centrales.length} ` +
+            'puestos centrales. Cambiar la modalidad ' +
+            'eliminará SOLO esos puestos. ¿Continuar?'
+        )
+    ) {
+      return;
+    }
+
+    actualizarCuadra(
+        cuadraActual.id,
+        c => ({
+          ...c,
+          modoCentral: nuevo,
+
+          puestos: c.puestos.filter(
+              p => !esCentral(p.carril)
+          )
+        })
+    );
+
+    setSeleccionados([]);
+
+    setMensaje(
+        nuevo === 'doble'
+            ? 'Dos filas centrales.'
+            : 'Fila central sencilla de ancho completo.'
+    );
+  }
+
+  // ------------------------------------------------
+  // FUSIONAR TODOS LOS PUESTOS SELECCIONADOS
+  // ------------------------------------------------
+
+  function fusionarSeleccionados() {
+    if (!cuadraActual) return;
+
+    const {
+      valido,
+      razon,
+      partes
+    } = validarFusion(
+        cuadraActual,
+        seleccionados
+    );
+
+    if (!valido) {
+      setMensaje(razon);
+      return;
+    }
+
+    // Una fila: unión longitudinal.
+    // Dos filas: unión de polígonos, posiblemente en L.
+    const carriles = new Set(
+        partes.map(p => p.carril)
+    );
+
+    const unico = carriles.size === 1;
+
+    const carril: Carril = unico
+        ? partes[0].carril
+        : 'Central fusionado';
+
+    const nuevo: Puesto = {
+      id: `P${++numeroPuestoRef.current}`,
+      carril,
+
+      desde: Math.min(
+          ...partes.map(p => p.desde)
+      ),
+
+      hasta: Math.max(
+          ...partes.map(p => p.hasta)
+      ),
+
+      // Preservar los puestos originales
+      // para permitir separarlos después.
+      partes: partes.map(
+          p => ({ ...p })
+      )
+    };
+
+    const conjunto = new Set(
+        seleccionados
+    );
+
+    actualizarCuadra(
+        cuadraActual.id,
+        c => ({
+          ...c,
+
+          puestos: [
+            ...c.puestos.filter(
+                p => !conjunto.has(p.id)
+            ),
+
+            nuevo
+          ]
+        })
+    );
+
+    setSeleccionados([
+      nuevo.id
+    ]);
+
+    setMensaje(
+        `${seleccionados.length} puestos ` +
+        `fusionados en ${nuevo.id}. ` +
+        'Puedes separarlos para recuperar sus divisiones.'
+    );
+  }
+
+  // ------------------------------------------------
+  // SEPARAR PUESTO FUSIONADO
+  // ------------------------------------------------
+
+  function separarFusionado() {
+    if (
+        !cuadraActual ||
+        seleccionados.length !== 1
+    ) {
+      return;
+    }
+
+    const fusion = cuadraActual.puestos.find(
+        p => p.id === seleccionados[0]
+    );
+
+    if (!fusion?.partes?.length) {
+      return;
+    }
+
+    const originales = fusion.partes.map(
+        p => ({
+          id: p.id,
+          carril: p.carril,
+          desde: p.desde,
+          hasta: p.hasta
+        })
+    );
+
+    actualizarCuadra(
+        cuadraActual.id,
+        c => ({
+          ...c,
+
+          puestos: [
+            ...c.puestos.filter(
+                p => p.id !== fusion.id
+            ),
+
+            ...originales
+          ]
+        })
+    );
+
+    setSeleccionados([]);
+
+    setMensaje(
+        'Puesto separado. Se recuperaron ' +
+        'los puestos anteriores a la fusión.'
+    );
+  }
+
+  // ------------------------------------------------
+  // MARCADORES DE BANQUETAS Y BOTONES +
+  // ------------------------------------------------
 
   useEffect(() => {
     marcadoresRef.current.forEach(
@@ -1323,26 +2637,27 @@ function App() {
 
     marcadoresRef.current = [];
 
-    const mapa = mapaRef.current;
+    const m = mapaRef.current;
+    const c = cuadraActual;
 
     if (
         !listo ||
-        !mapa ||
-        !cuadraActual ||
+        !m ||
+        !c ||
         modo !== 'ninguno'
     ) {
       return;
     }
 
     const g = obtenerGuias(
-        cuadraActual,
+        c,
         anchoCalle
     );
 
     const nuevos: Marker[] = [];
 
     // ---------------------------------------
-    // CUATRO PUNTOS ARRASTRABLES
+    // GUÍAS ARRASTRABLES
     // ---------------------------------------
 
     for (
@@ -1354,13 +2669,17 @@ function App() {
         const el =
             document.createElement('div');
 
+        el.title =
+            `Mover orilla ${lado.toUpperCase()}, ` +
+            `extremo ${extremo + 1}`;
+
         Object.assign(
             el.style,
             {
               width: '18px',
               height: '18px',
               borderRadius: '50%',
-              background: 'white',
+              background: '#fff',
 
               border:
                   `4px solid ${
@@ -1374,9 +2693,6 @@ function App() {
             }
         );
 
-        el.title =
-            `Arrastra el extremo ${extremo + 1} de la orilla ${lado.toUpperCase()}`;
-
         const marker = new Marker({
           element: el,
           draggable: true,
@@ -1385,44 +2701,41 @@ function App() {
             .setLngLat(
                 g[lado][extremo]
             )
-            .addTo(mapa);
+            .addTo(m);
 
         marker.on('dragend', () => {
           const p = marker.getLngLat();
 
           actualizarCuadra(
-              cuadraActual.id,
+              c.id,
               actual => {
-                const anterior = obtenerGuias(
+                const prev = obtenerGuias(
                     actual,
                     anchoCalle
                 );
 
-                const guias: Guias = {
+                const copia: Guias = {
                   a: [
-                    [...anterior.a[0]],
-                    [...anterior.a[1]]
+                    [...prev.a[0]],
+                    [...prev.a[1]]
                   ],
+
                   b: [
-                    [...anterior.b[0]],
-                    [...anterior.b[1]]
+                    [...prev.b[0]],
+                    [...prev.b[1]]
                   ]
                 };
 
-                guias[lado][extremo] = [
+                copia[lado][extremo] = [
                   p.lng,
                   p.lat
                 ];
 
                 return {
                   ...actual,
-                  guiasManuales: guias
+                  guiasManuales: copia
                 };
               }
-          );
-
-          setMensaje(
-              `Guías de ${cuadraActual.id} corregidas manualmente.`
           );
         });
 
@@ -1431,43 +2744,51 @@ function App() {
     }
 
     // ---------------------------------------
-    // BOTONES + DE LOS CUATRO CARRILES
+    // BOTONES + DE CARRILES
     // ---------------------------------------
 
-    CARRILES.forEach(
+    const carriles = carrilesDe(c);
+
+    carriles.forEach(
         (carril, indice) => {
-          const fraccion =
-              0.16 + indice * 0.2;
+          const f =
+              0.14 +
+              indice *
+              (
+                  0.7 /
+                  Math.max(
+                      1,
+                      carriles.length - 1
+                  )
+              );
 
-          const extremos = seccion(
-              g,
-              fraccion,
-              cuadraActual.anchoPerimetral,
-              cuadraActual.anchoCentral
-          )[carril.id];
-
-          const posicion = interpolar(
-              extremos,
-              0.5
+          const p = puntoMedio(
+              seccion(
+                  g,
+                  f,
+                  c.anchoPerimetral,
+                  c.anchoCentral
+              )[carril]
           );
 
-          const boton =
+          const el =
               document.createElement('button');
 
-          boton.type = 'button';
-          boton.textContent = '+';
+          el.type = 'button';
+          el.textContent = '+';
 
-          boton.title =
-              `Agregar puesto en ${carril.id} (${cuadraActual.id})`;
+          el.title =
+              `Agregar en ${carril}`;
 
           Object.assign(
-              boton.style,
+              el.style,
               {
                 width: '30px',
                 height: '30px',
                 borderRadius: '50%',
-                border: '2px solid white',
-                background: carril.color,
+                border: '2px solid #fff',
+                background: COLORES[carril],
+                color: '#111',
                 fontSize: '22px',
                 fontWeight: 'bold',
                 lineHeight: '22px',
@@ -1476,27 +2797,27 @@ function App() {
               }
           );
 
-          boton.addEventListener(
+          el.addEventListener(
               'click',
               e => {
                 e.preventDefault();
                 e.stopPropagation();
 
                 agregarPuesto(
-                    cuadraActual.id,
-                    carril.id
+                    c.id,
+                    carril
                 );
               }
           );
 
-          const marker = new Marker({
-            element: boton,
-            anchor: 'center'
-          })
-              .setLngLat(posicion)
-              .addTo(mapa);
-
-          nuevos.push(marker);
+          nuevos.push(
+              new Marker({
+                element: el,
+                anchor: 'center'
+              })
+                  .setLngLat(p)
+                  .addTo(m)
+          );
         }
     );
 
@@ -1504,10 +2825,12 @@ function App() {
 
     return () => {
       nuevos.forEach(
-          m => m.remove()
+          marker => marker.remove()
       );
 
-      if (marcadoresRef.current === nuevos) {
+      if (
+          marcadoresRef.current === nuevos
+      ) {
         marcadoresRef.current = [];
       }
     };
@@ -1519,163 +2842,9 @@ function App() {
     modo
   ]);
 
-  // -------------------------------------------
-  // AGREGAR PUESTO A UNA CUADRA CONCRETA
-  // -------------------------------------------
-
-  function agregarPuesto(
-      idCuadra: string,
-      carril: Carril
-  ) {
-    actualizarCuadra(
-        idCuadra,
-        c => {
-          const existentes = c.puestos
-              .filter(p => p.carril === carril)
-              .sort((a, b) => a.desde - b.desde);
-
-          const crear = (
-              desde: number,
-              hasta: number
-          ): Puesto => ({
-            id: `P${++contadorPuestoRef.current}`,
-            carril,
-            desde,
-            hasta
-          });
-
-          // Primer puesto.
-          if (!existentes.length) {
-            return {
-              ...c,
-              puestos: [
-                ...c.puestos,
-                crear(0, 1)
-              ]
-            };
-          }
-
-          // Buscar espacios disponibles.
-          const huecos: Array<{
-            desde: number;
-            hasta: number;
-          }> = [];
-
-          let cursor = 0;
-
-          for (const p of existentes) {
-            if (p.desde > cursor + 0.0001) {
-              huecos.push({
-                desde: cursor,
-                hasta: p.desde
-              });
-            }
-
-            cursor = Math.max(
-                cursor,
-                p.hasta
-            );
-          }
-
-          if (cursor < 0.9999) {
-            huecos.push({
-              desde: cursor,
-              hasta: 1
-            });
-          }
-
-          // Reutilizar huecos sin mover otros puestos.
-          if (huecos.length) {
-            const hueco = huecos.reduce(
-                (a, b) =>
-                    b.hasta - b.desde >
-                    a.hasta - a.desde
-                        ? b
-                        : a
-            );
-
-            return {
-              ...c,
-              puestos: [
-                ...c.puestos,
-                crear(
-                    hueco.desde,
-                    hueco.hasta
-                )
-              ]
-            };
-          }
-
-          // Si el carril está lleno,
-          // dividir el puesto más grande.
-          const mayor = existentes.reduce(
-              (a, b) =>
-                  b.hasta - b.desde >
-                  a.hasta - a.desde
-                      ? b
-                      : a
-          );
-
-          if (
-              mayor.hasta - mayor.desde < 0.04
-          ) {
-            return c;
-          }
-
-          const mitad =
-              (mayor.desde + mayor.hasta) / 2;
-
-          return {
-            ...c,
-
-            puestos: [
-              ...c.puestos.map(p =>
-                  p.id === mayor.id
-                      ? {
-                        ...p,
-                        hasta: mitad
-                      }
-                      : p
-              ),
-
-              crear(
-                  mitad,
-                  mayor.hasta
-              )
-            ]
-          };
-        }
-    );
-  }
-
-  // -------------------------------------------
-  // ELIMINAR PUESTO
-  // -------------------------------------------
-
-  function eliminarPuesto() {
-    if (
-        !cuadraActual ||
-        !puestoId
-    ) {
-      return;
-    }
-
-    actualizarCuadra(
-        cuadraActual.id,
-        c => ({
-          ...c,
-          puestos: c.puestos.filter(
-              p => p.id !== puestoId
-          )
-        })
-    );
-
-    setPuestoId(null);
-  }
-
-  // -------------------------------------------
-  // COMENZAR PERÍMETRO
-  // -------------------------------------------
+  // ------------------------------------------------
+  // DIBUJAR PERÍMETRO
+  // ------------------------------------------------
 
   function comenzarPerimetro() {
     verticesRef.current = [];
@@ -1684,28 +2853,23 @@ function App() {
     modoRef.current = 'perimetro';
     setModo('perimetro');
 
-    mapaRef.current?.getCanvas().style.setProperty(
+    mapaRef.current
+        ?.getCanvas()
+        .style.setProperty(
         'cursor',
         'crosshair'
     );
 
     setMensaje(
-        'Haz clic alrededor del tianguis. Necesitamos al menos tres vértices.'
+        'Marca al menos tres vértices y pulsa ' +
+        '«Cerrar perímetro».'
     );
   }
-
-  // -------------------------------------------
-  // CERRAR PERÍMETRO
-  // -------------------------------------------
 
   function cerrarPerimetro() {
     if (
         verticesRef.current.length < 3
     ) {
-      setMensaje(
-          'Faltan vértices: marca al menos tres puntos.'
-      );
-
       return;
     }
 
@@ -1719,7 +2883,9 @@ function App() {
     modoRef.current = 'ninguno';
     setModo('ninguno');
 
-    mapaRef.current?.getCanvas().style.setProperty(
+    mapaRef.current
+        ?.getCanvas()
+        .style.setProperty(
         'cursor',
         ''
     );
@@ -1735,33 +2901,30 @@ function App() {
     setFormularioAbierto(true);
   }
 
-  // -------------------------------------------
+  // ------------------------------------------------
   // GUARDAR TIANGUIS
-  // -------------------------------------------
+  // ------------------------------------------------
 
   function guardarTianguis() {
     const nombre = form.nombre.trim();
 
-    if (
-        !nombre ||
-        !form.dias.length ||
-        form.apertura >= form.cierre
-    ) {
-      setMensaje(
-          'Escribe un nombre, elige al menos un día y revisa el horario.'
-      );
-
-      return;
-    }
-
-    const verticesFinales =
+    const v =
         perimetroPendiente ??
         proyecto.tianguis?.vertices;
 
     if (
-        !verticesFinales ||
-        verticesFinales.length < 3
+        !nombre ||
+        !form.dias.length ||
+        !form.apertura ||
+        !form.cierre ||
+        form.apertura >= form.cierre ||
+        !v ||
+        v.length < 3
     ) {
+      setMensaje(
+          'Revisa nombre, días, horario y perímetro.'
+      );
+
       return;
     }
 
@@ -1775,36 +2938,58 @@ function App() {
         dias: form.dias,
         apertura: form.apertura,
         cierre: form.cierre,
-        vertices: verticesFinales
+        vertices: v
       }
     }));
 
     setPerimetroPendiente(null);
     setFormularioAbierto(false);
 
-    setMensaje(
-        `Tianguis «${nombre}» guardado. Ahora puedes dibujar sus cuadras.`
-    );
-
-    const caja = turf.bbox(
-        poligonoDe(verticesFinales)
+    const b = turf.bbox(
+        poligono(v)
     );
 
     mapaRef.current?.fitBounds(
         [
-          [caja[0], caja[1]],
-          [caja[2], caja[3]]
+          [b[0], b[1]],
+          [b[2], b[3]]
         ],
         {
           padding: 80,
           maxZoom: 17.5
         }
     );
+
+    setMensaje(
+        `Tianguis «${nombre}» guardado.`
+    );
   }
 
-  // -------------------------------------------
-  // CANCELAR DIBUJO
-  // -------------------------------------------
+  // ------------------------------------------------
+  // DIBUJAR CUADRA
+  // ------------------------------------------------
+
+  function comenzarCuadra() {
+    if (!proyecto.tianguis) return;
+
+    primerPuntoRef.current = null;
+
+    modoRef.current = 'cuadra';
+    setModo('cuadra');
+
+    setSeleccionados([]);
+
+    mapaRef.current
+        ?.getCanvas()
+        .style.setProperty(
+        'cursor',
+        'crosshair'
+    );
+
+    setMensaje(
+        'Marca dos esquinas sobre el eje de la calle.'
+    );
+  }
 
   function cancelarDibujo() {
     modoRef.current = 'ninguno';
@@ -1815,52 +3000,27 @@ function App() {
 
     primerPuntoRef.current = null;
 
-    mapaRef.current?.getCanvas().style.setProperty(
+    mapaRef.current
+        ?.getCanvas()
+        .style.setProperty(
         'cursor',
         ''
     );
 
     setMensaje(
-        'Dibujo cancelado. Se conservaron todos los datos anteriores.'
+        'Dibujo cancelado; se conservaron ' +
+        'los datos anteriores.'
     );
   }
 
-  // -------------------------------------------
-  // COMENZAR OTRA CUADRA
-  // -------------------------------------------
-
-  function comenzarCuadra() {
-    if (!proyecto.tianguis) {
-      return;
-    }
-
-    primerPuntoRef.current = null;
-
-    modoRef.current = 'cuadra';
-    setModo('cuadra');
-
-    setPuestoId(null);
-
-    mapaRef.current?.getCanvas().style.setProperty(
-        'cursor',
-        'crosshair'
-    );
-
-    setMensaje(
-        'Marca el comienzo y el final de una cuadra, sobre el eje de la calle.'
-    );
-  }
-
-  // -------------------------------------------
-  // EDITAR DATOS DEL TIANGUIS
-  // -------------------------------------------
+  // ------------------------------------------------
+  // EDITAR TIANGUIS
+  // ------------------------------------------------
 
   function editarDatos() {
-    if (!proyecto.tianguis) {
-      return;
-    }
-
     const t = proyecto.tianguis;
+
+    if (!t) return;
 
     setForm({
       nombre: t.nombre,
@@ -1873,39 +3033,36 @@ function App() {
     setFormularioAbierto(true);
   }
 
-  // -------------------------------------------
+  // ------------------------------------------------
   // INTERFAZ
-  // -------------------------------------------
+  // ------------------------------------------------
 
-  const estilInput = {
+  const inputStyle = {
     width: '100%',
-    padding: '8px',
-    marginTop: '5px'
+    padding: 8,
+    marginTop: 5
   };
 
   return (
       <div className="app">
         <div
-            ref={mapaContenedorRef}
+            ref={contenedorRef}
             className="map-container"
         />
 
         <aside className="panel-laboratorio">
           <h2>Marchantitos</h2>
-
-          <p>
-            Editor de tianguis y cuadras
-          </p>
+          <p>Editor de tianguis y puestos</p>
 
           <h4>1. Tianguis</h4>
 
           {!proyecto.tianguis ? (
               <button
-                  onClick={comenzarPerimetro}
                   disabled={
                       !listo ||
                       modo !== 'ninguno'
                   }
+                  onClick={comenzarPerimetro}
               >
                 Dibujar perímetro
               </button>
@@ -1924,26 +3081,26 @@ function App() {
                 </p>
 
                 <button onClick={editarDatos}>
-                  Editar datos del tianguis
+                  Editar datos
                 </button>
               </>
           )}
 
           {modo === 'perimetro' && (
               <>
-                <p className="mensaje">
-                  Vértices marcados: {vertices.length}
+                <p className="nota">
+                  Vértices: {vertices.length}
                 </p>
 
                 <button
-                    onClick={cerrarPerimetro}
                     disabled={vertices.length < 3}
+                    onClick={cerrarPerimetro}
                 >
                   Cerrar perímetro
                 </button>
 
                 <button onClick={cancelarDibujo}>
-                  Cancelar dibujo
+                  Cancelar
                 </button>
               </>
           )}
@@ -1955,12 +3112,12 @@ function App() {
           </h4>
 
           <button
-              onClick={comenzarCuadra}
               disabled={
                   !listo ||
                   !proyecto.tianguis ||
                   modo !== 'ninguno'
               }
+              onClick={comenzarCuadra}
           >
             + Marcar otra cuadra
           </button>
@@ -1973,7 +3130,7 @@ function App() {
 
           <div
               style={{
-                maxHeight: 170,
+                maxHeight: 145,
                 overflowY: 'auto',
                 marginTop: 8
               }}
@@ -1984,24 +3141,20 @@ function App() {
                         key={c.id}
                         onClick={() => {
                           setCuadraId(c.id);
-                          setPuestoId(null);
+                          setSeleccionados([]);
                         }}
                         style={{
                           background:
                               cuadraId === c.id
                                   ? '#DCEAFE'
-                                  : '#F3F4F6',
-
-                          fontWeight:
-                              cuadraId === c.id
-                                  ? 'bold'
-                                  : 'normal'
+                                  : '#F3F4F6'
                         }}
                     >
                       Cuadra {i + 1}
                       {' · '}
                       {c.puestos.length} puestos
-                      {cuadraId === c.id ? ' ✓' : ''}
+                      {' '}
+                      {cuadraId === c.id ? '✓' : ''}
                     </button>
                 )
             )}
@@ -2012,16 +3165,14 @@ function App() {
                 <hr />
 
                 <h4>
-                  3. Ajustes de {cuadraActual.id}
+                  3. Configuración de {cuadraActual.id}
                 </h4>
 
-                <label>
-                  Tipo de calle
-                </label>
+                <label>Tipo de calle</label>
 
                 <select
+                    style={inputStyle}
                     value={cuadraActual.tipoCalle}
-                    style={estilInput}
                     onChange={e =>
                         actualizarCuadra(
                             cuadraActual.id,
@@ -2034,13 +3185,13 @@ function App() {
                         )
                     }
                 >
-                  {Object.entries(TIPOS_CALLE).map(
-                      ([id, tipo]) => (
+                  {Object.entries(TIPOS).map(
+                      ([id, t]) => (
                           <option
                               key={id}
                               value={id}
                           >
-                            {tipo.nombre}
+                            {t.nombre}
                           </option>
                       )
                   )}
@@ -2063,8 +3214,9 @@ function App() {
                             cuadraActual.id,
                             c => ({
                               ...c,
-                              recorte:
-                                  Number(e.target.value),
+                              recorte: Number(
+                                  e.target.value
+                              ),
                               guiasManuales: null
                             })
                         )
@@ -2088,8 +3240,9 @@ function App() {
                             cuadraActual.id,
                             c => ({
                               ...c,
-                              anchoPerimetral:
-                                  Number(e.target.value)
+                              anchoPerimetral: Number(
+                                  e.target.value
+                              )
                             })
                         )
                     }
@@ -2099,6 +3252,7 @@ function App() {
                   Centrales:
                   {' '}
                   {cuadraActual.anchoCentral.toFixed(1)}
+                  {' por fila'}
                 </label>
 
                 <input
@@ -2112,8 +3266,9 @@ function App() {
                             cuadraActual.id,
                             c => ({
                               ...c,
-                              anchoCentral:
-                                  Number(e.target.value)
+                              anchoCentral: Number(
+                                  e.target.value
+                              )
                             })
                         )
                     }
@@ -2134,106 +3289,240 @@ function App() {
                 </button>
 
                 <p className="nota">
-                  Arrastra los cuatro círculos
-                  para alinear esta cuadra con
-                  las banquetas. Los otros
-                  tramos no se modifican.
+                  Los círculos de colores ajustan
+                  las banquetas.
                 </p>
 
-                <h4>
-                  4. Agregar puestos
-                </h4>
+                <h4>4. Filas centrales</h4>
 
-                {CARRILES.map(carril => (
-                    <div
-                        key={carril.id}
-                        style={{
-                          display: 'flex',
-                          gap: 8,
-                          alignItems: 'center',
-                          marginBottom: 5
-                        }}
-                    >
-                <span
+                <label
                     style={{
-                      background: carril.color,
-                      width: 12,
-                      height: 12,
-                      borderRadius: 2
+                      display: 'flex',
+                      gap: 8,
+                      alignItems: 'center'
                     }}
-                />
+                >
+                  <input
+                      type="radio"
+                      name={`modo-${cuadraActual.id}`}
+                      checked={
+                          cuadraActual.modoCentral === 'doble'
+                      }
+                      onChange={() =>
+                          cambiarModoCentral('doble')
+                      }
+                  />
+                  Dos filas centrales
+                </label>
 
-                      <span
-                          style={{
-                            flex: 1,
-                            fontSize: 12
-                          }}
-                      >
-                  {carril.id}
-                        {' ('}
-                        {cuadraActual.puestos.filter(
-                            p => p.carril === carril.id
-                        ).length}
-                        {')'}
-                </span>
+                <label
+                    style={{
+                      display: 'flex',
+                      gap: 8,
+                      alignItems: 'center'
+                    }}
+                >
+                  <input
+                      type="radio"
+                      name={`modo-${cuadraActual.id}`}
+                      checked={
+                          cuadraActual.modoCentral === 'sencilla'
+                      }
+                      onChange={() =>
+                          cambiarModoCentral('sencilla')
+                      }
+                  />
+                  Fila central sencilla (ancho completo)
+                </label>
 
-                      <button
-                          style={{
-                            width: 35,
-                            margin: 0,
-                            padding: 5
-                          }}
-                          onClick={() =>
-                              agregarPuesto(
-                                  cuadraActual.id,
-                                  carril.id
-                              )
-                          }
-                      >
-                        +
-                      </button>
-                    </div>
-                ))}
+                <hr />
 
-                <h4>
-                  Puestos de esta cuadra
-                </h4>
+                <h4>5. Agregar puestos</h4>
+
+                {carrilesDe(cuadraActual).map(
+                    carril => (
+                        <div
+                            key={carril}
+                            style={{
+                              display: 'flex',
+                              gap: 8,
+                              alignItems: 'center',
+                              marginBottom: 5
+                            }}
+                        >
+                  <span
+                      style={{
+                        width: 12,
+                        height: 12,
+                        borderRadius: 2,
+                        background: COLORES[carril],
+                        flexShrink: 0
+                      }}
+                  />
+
+                          <span
+                              style={{
+                                flex: 1,
+                                fontSize: 12
+                              }}
+                          >
+                    {carril}
+                            {' ('}
+                            {cuadraActual.puestos.filter(
+                                p => p.carril === carril
+                            ).length}
+                            {')'}
+                  </span>
+
+                          <button
+                              style={{
+                                width: 35,
+                                margin: 0,
+                                padding: 5
+                              }}
+                              onClick={() =>
+                                  agregarPuesto(
+                                      cuadraActual.id,
+                                      carril
+                                  )
+                              }
+                          >
+                            +
+                          </button>
+                        </div>
+                    )
+                )}
+
+                <hr />
+
+                <h4>6. Seleccionar y fusionar</h4>
+
+                <p className="nota">
+                  Clic para seleccionar uno.
+                  Ctrl (Windows) o ⌘ Cmd (Mac)
+                  + clic para agregar o quitar otros.
+                </p>
+
+                <label className="opcion-check">
+                  <input
+                      type="checkbox"
+                      checked={seleccionMultiple}
+                      onChange={e =>
+                          setSeleccionMultiple(e.target.checked)
+                      }
+                  />
+                  Selección múltiple sin teclado
+                  (útil en móvil)
+                </label>
+
+                <p className="nota">
+                  Seleccionados:
+                  {' '}
+                  <strong>{seleccionados.length}</strong>
+                </p>
 
                 <div
                     style={{
-                      maxHeight: 155,
+                      maxHeight: 190,
                       overflowY: 'auto'
                     }}
                 >
-                  {cuadraActual.puestos.map(p => (
-                      <button
-                          key={p.id}
-                          onClick={() =>
-                              setPuestoId(p.id)
-                          }
-                          style={{
-                            background:
-                                puestoId === p.id
-                                    ? '#DCEAFE'
-                                    : '#F3F4F6'
-                          }}
-                      >
-                        {p.id} · {p.carril}
-                      </button>
-                  ))}
+                  {cuadraActual.puestos.map(
+                      p => (
+                          <button
+                              key={p.id}
+                              onClick={e =>
+                                  seleccionarRef.current(
+                                      p.id,
+                                      cuadraActual.id,
+                                      e.ctrlKey ||
+                                      e.metaKey ||
+                                      seleccionMultiple
+                                  )
+                              }
+                              style={{
+                                background:
+                                    seleccionados.includes(p.id)
+                                        ? '#DCEAFE'
+                                        : '#F3F4F6'
+                              }}
+                          >
+                            {seleccionados.includes(p.id)
+                                ? '✓ '
+                                : ''}
+                            {p.id} · {p.carril}
+                            {p.partes ? ' (fusionado)' : ''}
+                          </button>
+                      )
+                  )}
                 </div>
 
-                {puestoActual && (
-                    <button
-                        onClick={eliminarPuesto}
-                        style={{
-                          color: '#B42318'
-                        }}
-                    >
-                      − Eliminar {puestoActual.id}
-                      {' (deja hueco)'}
-                    </button>
+                {seleccionados.length >= 2 && (
+                    <>
+                      <p
+                          className="nota"
+                          style={{
+                            color: comprobacion.valido
+                                ? '#166534'
+                                : '#B42318'
+                          }}
+                      >
+                        {comprobacion.valido
+                            ? 'Los puestos forman una zona ' +
+                            'continua y se pueden fusionar.'
+                            : comprobacion.razon}
+                      </p>
+
+                      <button
+                          disabled={!comprobacion.valido}
+                          onClick={fusionarSeleccionados}
+                      >
+                        Fusionar {seleccionados.length} puestos
+                      </button>
+                    </>
                 )}
+
+                {seleccionados.length === 1 &&
+                    puestosElegidos[0]?.partes && (
+                        <button onClick={separarFusionado}>
+                          Separar puesto fusionado
+                        </button>
+                    )}
+
+                {!!seleccionados.length && (
+                    <>
+                      <button
+                          onClick={() =>
+                              setSeleccionados([])
+                          }
+                      >
+                        Limpiar selección
+                      </button>
+
+                      <button
+                          style={{
+                            color: '#B42318'
+                          }}
+                          onClick={eliminarSeleccionados}
+                      >
+                        − Eliminar
+                        {' '}
+                        {seleccionados.length === 1
+                            ? 'puesto'
+                            : `${seleccionados.length} puestos`}
+                        {' (dejar hueco)'}
+                      </button>
+                    </>
+                )}
+
+                <p className="nota">
+                  Las divisiones blancas entre
+                  dos puestos simples se pueden
+                  arrastrar directamente.
+                  Para modificar divisiones dentro
+                  de un puesto fusionado,
+                  primero sepáralo.
+                </p>
               </>
           )}
 
@@ -2241,9 +3530,7 @@ function App() {
 
           <h4>Mapa</h4>
 
-          <label>
-            Pitch: {pitch}°
-          </label>
+          <label>Pitch: {pitch}°</label>
 
           <input
               type="range"
@@ -2251,15 +3538,11 @@ function App() {
               max="60"
               value={pitch}
               onChange={e =>
-                  setPitch(
-                      Number(e.target.value)
-                  )
+                  setPitch(Number(e.target.value))
               }
           />
 
-          <label>
-            Bearing: {bearing}°
-          </label>
+          <label>Bearing: {bearing}°</label>
 
           <input
               type="range"
@@ -2267,9 +3550,7 @@ function App() {
               max="180"
               value={bearing}
               onChange={e =>
-                  setBearing(
-                      Number(e.target.value)
-                  )
+                  setBearing(Number(e.target.value))
               }
           />
 
@@ -2287,7 +3568,6 @@ function App() {
                     )
                 }
             />
-
             Zoom proporcional
           </label>
 
@@ -2312,17 +3592,11 @@ function App() {
           />
 
           <p className="nota">
-            Total:
-            {' '}
             {proyecto.cuadras.length}
-            {' '}
-            cuadras y
-            {' '}
+            {' cuadras · '}
             {totalPuestos}
-            {' '}
-            puestos.
-            Guardado automático en
-            este navegador.
+            {' puestos. '}
+            Guardado local automático.
           </p>
 
           <p className="mensaje">
@@ -2330,9 +3604,7 @@ function App() {
           </p>
         </aside>
 
-        {/* ------------------------------------
-          FORMULARIO DEL TIANGUIS
-         ------------------------------------ */}
+        {/* FORMULARIO DEL TIANGUIS */}
 
         {formularioAbierto && (
             <div
@@ -2364,21 +3636,19 @@ function App() {
                       : 'Crear tianguis'}
                 </h2>
 
-                <label>
-                  Nombre
-                </label>
+                <label>Nombre</label>
 
                 <input
-                    style={estilInput}
+                    style={inputStyle}
                     value={form.nombre}
                     autoFocus
+                    placeholder="Ej. Tianguis Monte Carmelo"
                     onChange={e =>
                         setForm(f => ({
                           ...f,
                           nombre: e.target.value
                         }))
                     }
-                    placeholder="Ej. Tianguis Monte Carmelo"
                 />
 
                 <label
@@ -2410,11 +3680,12 @@ function App() {
                       >
                         <input
                             type="checkbox"
-                            checked={form.dias.includes(dia)}
+                            checked={
+                              form.dias.includes(dia)
+                            }
                             onChange={e =>
                                 setForm(f => ({
                                   ...f,
-
                                   dias: e.target.checked
                                       ? [...f.dias, dia]
                                       : f.dias.filter(
@@ -2423,7 +3694,6 @@ function App() {
                                 }))
                             }
                         />
-
                         {dia}
                       </label>
                   ))}
@@ -2437,13 +3707,11 @@ function App() {
                     }}
                 >
                   <div style={{ flex: 1 }}>
-                    <label>
-                      Abre
-                    </label>
+                    <label>Abre</label>
 
                     <input
                         type="time"
-                        style={estilInput}
+                        style={inputStyle}
                         value={form.apertura}
                         onChange={e =>
                             setForm(f => ({
@@ -2455,13 +3723,11 @@ function App() {
                   </div>
 
                   <div style={{ flex: 1 }}>
-                    <label>
-                      Cierra
-                    </label>
+                    <label>Cierra</label>
 
                     <input
                         type="time"
-                        style={estilInput}
+                        style={inputStyle}
                         value={form.cierre}
                         onChange={e =>
                             setForm(f => ({
@@ -2484,7 +3750,7 @@ function App() {
 
                 <textarea
                     rows={3}
-                    style={estilInput}
+                    style={inputStyle}
                     value={form.descripcion}
                     onChange={e =>
                         setForm(f => ({
@@ -2494,32 +3760,22 @@ function App() {
                     }
                 />
 
-                <p
-                    style={{
-                      fontSize: 12,
-                      color: '#666'
-                    }}
-                >
-                  Los puestos de las cuadras
-                  se asociarán a este tianguis.
-                </p>
-
                 <button
-                    onClick={guardarTianguis}
                     style={{
                       padding: 10,
                       marginRight: 8
                     }}
+                    onClick={guardarTianguis}
                 >
                   Guardar tianguis
                 </button>
 
                 <button
+                    style={{ padding: 10 }}
                     onClick={() => {
                       setFormularioAbierto(false);
                       setPerimetroPendiente(null);
                     }}
-                    style={{ padding: 10 }}
                 >
                   Cancelar
                 </button>
