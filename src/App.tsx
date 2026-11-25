@@ -1,5 +1,4 @@
-
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Map as MapLibreMap,
   Marker,
@@ -56,6 +55,7 @@ type Cuadra = {
   anchoCentral: number;
   guiasManuales: Guias | null;
   modoCentral: ModoCentral;
+  carrilesDesactivados: CarrilBase[];
   puestos: Puesto[];
 };
 
@@ -81,7 +81,18 @@ type Arrastre = {
   carril: CarrilBase;
 };
 
+type MenuContextual = {
+  x: number;
+  y: number;
+  cuadraId: string;
+  puestoId: string | null;
+  carriles: CarrilBase[];
+};
+
 const ALMACEN = 'marchantitos-editor-v2';
+const MAX_HISTORIAL = 50;
+const TIEMPO_PULSACION = 600;
+const TOL_PULSACION = 10;
 const TOL = 0.00001;
 
 const DIAS = [
@@ -168,6 +179,11 @@ function cargarProyecto(): Proyecto {
                 : 'doble',
 
         guiasManuales: c.guiasManuales ?? null,
+
+        // Los proyectos guardados anteriormente conservan todos sus carriles.
+        carrilesDesactivados: Array.isArray(c.carrilesDesactivados)
+            ? c.carrilesDesactivados.filter(x => carrilesConfigurados(c).includes(x))
+            : [],
 
         puestos: Array.isArray(c.puestos)
             ? c.puestos.map(p => {
@@ -401,8 +417,8 @@ function seccion(
   };
 }
 
-function carrilesDe(c: Cuadra): CarrilBase[] {
-  return c.modoCentral === 'doble'
+function carrilesConfigurados(c: Cuadra): CarrilBase[] {
+  return c.modoCentral !== 'sencilla'
       ? [
         'Perimetral A',
         'Central A',
@@ -414,6 +430,12 @@ function carrilesDe(c: Cuadra): CarrilBase[] {
         'Central sencilla',
         'Perimetral B'
       ];
+}
+
+function carrilesDe(c: Cuadra): CarrilBase[] {
+  return carrilesConfigurados(c).filter(
+      carril => !c.carrilesDesactivados.includes(carril)
+  );
 }
 
 function esCentral(c: Carril): boolean {
@@ -445,6 +467,16 @@ function piezasOcupando(
   return piezas(p).filter(
       x => x.carril === carril
   );
+}
+
+// Si una fusión ocupa dos filas, recupera únicamente las piezas
+// de la fila que se conserva. No borra puestos ajenos al carril.
+function puestosSinCarril(puestos: Puesto[], carril: CarrilBase): Puesto[] {
+  return puestos.flatMap(p => {
+    const partes = piezas(p);
+    if (!partes.some(x => x.carril === carril)) return [p];
+    return partes.filter(x => x.carril !== carril).map(x => ({ ...x }));
+  });
 }
 
 function minimo(c: Cuadra): number {
@@ -681,6 +713,11 @@ function App() {
 
   const [proyecto, setProyecto] =
       useState<Proyecto>(inicial);
+  const historialRef = useRef<{ anteriores: Proyecto[]; siguientes: Proyecto[] }>({
+    anteriores: [], siguientes: []
+  });
+  const grupoRef = useRef<{ inicio: Proyecto; tipo: 'division' | 'slider' } | null>(null);
+  const [historial, setHistorial] = useState({ deshacer: 0, rehacer: 0 });
 
   const [cuadraId, setCuadraId] =
       useState<string | null>(
@@ -694,6 +731,11 @@ function App() {
   // Útil para móviles sin teclado físico.
   const [seleccionMultiple, setSeleccionMultiple] =
       useState(false);
+
+  const [menuContextual, setMenuContextual] =
+      useState<MenuContextual | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const ignorarClickContextualRef = useRef(0);
 
   const [listo, setListo] =
       useState(false);
@@ -789,16 +831,17 @@ function App() {
   const seleccionMultipleRef =
       useRef(seleccionMultiple);
 
+  const seleccionActualRef = useRef({ cuadraId, seleccionados });
+
   useEffect(() => {
-    proyectoRef.current = proyecto;
+    seleccionActualRef.current = { cuadraId, seleccionados };
+  }, [cuadraId, seleccionados]);
+
+  useEffect(() => {
     anchoRef.current = anchoCalle;
     seleccionMultipleRef.current = seleccionMultiple;
 
-  }, [
-    proyecto,
-    anchoCalle,
-    seleccionMultiple
-  ]);
+  }, [anchoCalle, seleccionMultiple]);
 
   const numeroCuadraRef = useRef(
       Math.max(
@@ -883,23 +926,158 @@ function App() {
   }, [cuadraId]);
 
   // ------------------------------------------------
+  // MENÚ CONTEXTUAL: CIERRE Y POSICIÓN
+  // ------------------------------------------------
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!menuContextual || !el) return;
+    const margen = 8;
+    el.style.left = `${Math.max(margen, Math.min(menuContextual.x,
+        window.innerWidth - el.offsetWidth - margen))}px`;
+    el.style.top = `${Math.max(margen, Math.min(menuContextual.y,
+        window.innerHeight - el.offsetHeight - margen))}px`;
+    el.focus({ preventScroll: true });
+  }, [menuContextual]);
+
+  useEffect(() => {
+    if (!menuContextual) return;
+    const fuera = (e: PointerEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) {
+        setMenuContextual(null);
+      }
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuContextual(null);
+    };
+    const cerrar = () => setMenuContextual(null);
+    document.addEventListener('pointerdown', fuera);
+    document.addEventListener('keydown', escape);
+    window.addEventListener('resize', cerrar);
+    return () => {
+      document.removeEventListener('pointerdown', fuera);
+      document.removeEventListener('keydown', escape);
+      window.removeEventListener('resize', cerrar);
+    };
+  }, [menuContextual]);
+
+  useEffect(() => {
+    if (modo !== 'ninguno' || formularioAbierto) setMenuContextual(null);
+  }, [modo, formularioAbierto]);
+
+  function abrirMenuContextual(menu: MenuContextual) {
+    if (modoRef.current !== 'ninguno' || arrastreRef.current) return;
+    const c = proyectoRef.current.cuadras.find(x => x.id === menu.cuadraId);
+    if (!c) return;
+    const actuales = seleccionActualRef.current;
+    setCuadraId(c.id);
+    if (menu.puestoId) {
+      // Clic derecho en un puesto seleccionado conserva la selección múltiple.
+      if (actuales.cuadraId !== c.id || !actuales.seleccionados.includes(menu.puestoId)) {
+        setSeleccionados([menu.puestoId]);
+      }
+    } else {
+      setSeleccionados([]);
+    }
+    setMenuContextual(menu);
+  }
+
+  // ------------------------------------------------
   // ACTUALIZAR CUADRA
   // ------------------------------------------------
 
-  function actualizarCuadra(
-      id: string,
-      editar: (c: Cuadra) => Cuadra
-  ) {
-    setProyecto(p => ({
-      ...p,
+  // Todas las ediciones pasan por aquí. Las instantáneas son inmutables;
+  // no se ejecutan efectos secundarios dentro de actualizadores de React.
+  function publicarProyecto(nuevo: Proyecto) {
+    proyectoRef.current = nuevo;
+    setProyecto(nuevo);
+  }
 
-      cuadras: p.cuadras.map(
-          c => c.id === id
-              ? editar(c)
-              : c
-      )
+  function refrescarHistorial() {
+    setHistorial({
+      deshacer: historialRef.current.anteriores.length,
+      rehacer: historialRef.current.siguientes.length
+    });
+  }
+
+  function registrarAnterior(anterior: Proyecto) {
+    const h = historialRef.current;
+    h.anteriores = [...h.anteriores, anterior].slice(-MAX_HISTORIAL);
+    h.siguientes = [];
+    refrescarHistorial();
+  }
+
+  function comenzarGrupo(tipo: 'division' | 'slider') {
+    if (grupoRef.current) finalizarGrupo();
+    grupoRef.current = { inicio: proyectoRef.current, tipo };
+  }
+
+  function finalizarGrupo(tipo?: 'division' | 'slider') {
+    const grupo = grupoRef.current;
+    if (!grupo || (tipo && grupo.tipo !== tipo)) return;
+    grupoRef.current = null;
+    if (JSON.stringify(grupo.inicio) !== JSON.stringify(proyectoRef.current)) {
+      registrarAnterior(grupo.inicio);
+    }
+  }
+
+  function cambiarProyecto(editar: (p: Proyecto) => Proyecto) {
+    const anterior = proyectoRef.current;
+    const nuevo = editar(anterior);
+    if (nuevo === anterior || JSON.stringify(nuevo) === JSON.stringify(anterior)) return;
+    if (!grupoRef.current) registrarAnterior(anterior);
+    publicarProyecto(nuevo);
+  }
+
+  function actualizarCuadra(id: string, editar: (c: Cuadra) => Cuadra) {
+    cambiarProyecto(p => ({
+      ...p,
+      cuadras: p.cuadras.map(c => c.id === id ? editar(c) : c)
     }));
   }
+
+  function navegarHistorial(direccion: 'deshacer' | 'rehacer') {
+    if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || grupoRef.current) return;
+    const h = historialRef.current;
+    const origen = direccion === 'deshacer' ? h.anteriores : h.siguientes;
+    const destino = direccion === 'deshacer' ? h.siguientes : h.anteriores;
+    const nuevo = origen.pop();
+    if (!nuevo) return;
+    destino.push(proyectoRef.current);
+    publicarProyecto(nuevo);
+    setMenuContextual(null);
+    setSeleccionados([]);
+    setCuadraId(id => nuevo.cuadras.some(c => c.id === id) ? id : nuevo.cuadras[0]?.id ?? null);
+    refrescarHistorial();
+    setMensaje(direccion === 'deshacer' ? 'Último cambio deshecho.' : 'Cambio rehecho.');
+  }
+
+  useEffect(() => {
+    function teclado(e: KeyboardEvent) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.repeat) return;
+      const objetivo = e.target;
+      if (objetivo instanceof HTMLElement && (
+          objetivo.isContentEditable || objetivo.closest('[contenteditable="true"], textarea, select') ||
+          (objetivo instanceof HTMLInputElement && !['range', 'checkbox', 'radio', 'button'].includes(objetivo.type))
+      )) return;
+      if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || grupoRef.current) return;
+      const tecla = e.key.toLowerCase();
+      if (tecla !== 'z' && tecla !== 'y') return;
+      e.preventDefault();
+      navegarHistorial(tecla === 'y' || e.shiftKey ? 'rehacer' : 'deshacer');
+    }
+    const terminarSlider = () => finalizarGrupo('slider');
+    window.addEventListener('keydown', teclado);
+    window.addEventListener('pointerup', terminarSlider);
+    window.addEventListener('pointercancel', terminarSlider);
+    window.addEventListener('blur', terminarSlider);
+    return () => {
+      window.removeEventListener('keydown', teclado);
+      window.removeEventListener('pointerup', terminarSlider);
+      window.removeEventListener('pointercancel', terminarSlider);
+      window.removeEventListener('blur', terminarSlider);
+    };
+  }, [formularioAbierto]);
 
   // ------------------------------------------------
   // GUARDADO AUTOMÁTICO
@@ -1107,6 +1285,118 @@ function App() {
       );
     });
 
+    // El punto de MapLibre usa coordenadas relativas al contenedor del mapa.
+    function menuEnPunto(x: number, y: number, clientX: number, clientY: number) {
+      if (modoRef.current !== 'ninguno' || arrastreRef.current ||
+          !mapa.getLayer('puestos-relleno') || !mapa.getLayer('carriles-hitbox') ||
+          !mapa.getLayer('cuadras-hitbox')) {
+        return false;
+      }
+      const encontrados = mapa.queryRenderedFeatures([x, y], {
+        layers: ['puestos-relleno', 'carriles-hitbox', 'cuadras-hitbox']
+      });
+      const puesto = encontrados.find(f => f.layer.id === 'puestos-relleno');
+      if (puesto) {
+        const props = puesto.properties;
+        const c = proyectoRef.current.cuadras.find(a => a.id === props?.cuadraId);
+        const p = c?.puestos.find(a => a.id === props?.id);
+        if (c && p) {
+          abrirMenuContextual({
+            x: clientX, y: clientY, cuadraId: c.id, puestoId: p.id,
+            carriles: [...new Set(piezas(p).map(a => a.carril))]
+                .filter(a => carrilesDe(c).includes(a))
+          });
+          return true;
+        }
+      }
+      const area = encontrados.find(f => f.layer.id === 'carriles-hitbox');
+      const c = proyectoRef.current.cuadras.find(a => a.id === area?.properties?.cuadraId);
+      const carril = area?.properties?.carril as CarrilBase | undefined;
+      if (c && carril && carrilesDe(c).includes(carril)) {
+        abrirMenuContextual({
+          x: clientX, y: clientY, cuadraId: c.id, puestoId: null, carriles: [carril]
+        });
+        return true;
+      }
+      const areaCuadra = encontrados.find(f => f.layer.id === 'cuadras-hitbox');
+      const cuadra = proyectoRef.current.cuadras.find(a => a.id === areaCuadra?.properties?.cuadraId);
+      if (!cuadra) return false;
+      abrirMenuContextual({ x: clientX, y: clientY, cuadraId: cuadra.id, puestoId: null, carriles: [] });
+      return true;
+    }
+
+    mapa.on('contextmenu', e => {
+      e.originalEvent.preventDefault();
+      if (Date.now() < ignorarClickContextualRef.current) return;
+      const abierto = menuEnPunto(e.point.x, e.point.y,
+          e.originalEvent.clientX, e.originalEvent.clientY);
+      if (abierto) {
+        e.preventDefault();
+        // Algunos navegadores táctiles emiten contextmenu por sí mismos.
+        // Evita que el temporizador o el clic posterior repitan la acción.
+        if (toque) {
+          pulsacionAbierta = true;
+          cancelarPulsacion();
+          ignorarClickContextualRef.current = Date.now() + 1000;
+        }
+      }
+    });
+
+    // Pulsación prolongada táctil. Se cancela si se desplaza el dedo,
+    // se inicia un arrastre o se utiliza más de un dedo.
+    const superficie = mapa.getCanvasContainer();
+    let temporizador: number | undefined;
+    let toque: { x: number; y: number } | null = null;
+    let pulsacionAbierta = false;
+    function cancelarPulsacion() {
+      if (temporizador !== undefined) window.clearTimeout(temporizador);
+      temporizador = undefined;
+      toque = null;
+    }
+    function iniciarPulsacion(e: TouchEvent) {
+      cancelarPulsacion();
+      if (e.touches.length !== 1 || e.target !== mapa.getCanvas()) return;
+      pulsacionAbierta = false;
+      toque = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      temporizador = window.setTimeout(() => {
+        if (!toque || arrastreRef.current) return;
+        const rect = mapa.getCanvas().getBoundingClientRect();
+        pulsacionAbierta = menuEnPunto(toque.x - rect.left, toque.y - rect.top,
+            toque.x, toque.y);
+        if (pulsacionAbierta) {
+          ignorarClickContextualRef.current = Date.now() + 1000;
+        }
+      }, TIEMPO_PULSACION);
+    }
+    function moverPulsacion(e: TouchEvent) {
+      if (!toque) return;
+      if (e.touches.length !== 1 || Math.hypot(
+          e.touches[0].clientX - toque.x, e.touches[0].clientY - toque.y
+      ) > TOL_PULSACION) cancelarPulsacion();
+    }
+    function finalizarPulsacion() {
+      if (pulsacionAbierta) {
+        ignorarClickContextualRef.current = Date.now() + 500;
+        pulsacionAbierta = false;
+      }
+      cancelarPulsacion();
+    }
+    function evitarClickPosterior(e: MouseEvent) {
+      if (Date.now() < ignorarClickContextualRef.current) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }
+    superficie.addEventListener('touchstart', iniciarPulsacion, { passive: true });
+    superficie.addEventListener('touchmove', moverPulsacion, { passive: true });
+    superficie.addEventListener('touchend', finalizarPulsacion);
+    superficie.addEventListener('touchcancel', finalizarPulsacion);
+    superficie.addEventListener('click', evitarClickPosterior, true);
+    mapa.on('movestart', () => {
+      cancelarPulsacion();
+      setMenuContextual(null);
+    });
+
     mapa.on('load', () => {
       const originales:
           Record<string, unknown> = {};
@@ -1142,6 +1432,8 @@ function App() {
         'borrador',
         'borrador-puntos',
         'guias',
+        'cuadras-hitbox',
+        'carriles-hitbox',
         'puestos',
         'divisiones'
       ]
@@ -1263,6 +1555,21 @@ function App() {
       // PUESTOS
       // ---------------------------------------
 
+      // Área de la cuadra, incluso sin carriles activos.
+      mapa.addLayer({
+        id: 'cuadras-hitbox', type: 'fill', source: 'cuadras-hitbox',
+        paint: { 'fill-color': '#FFFFFF', 'fill-opacity': 0.001 }
+      });
+
+      // Área invisible de cada carril activo: permite abrir el menú
+      // en los huecos o cuando todavía no tiene puestos.
+      mapa.addLayer({
+        id: 'carriles-hitbox',
+        type: 'fill',
+        source: 'carriles-hitbox',
+        paint: { 'fill-color': '#FFFFFF', 'fill-opacity': 0.001 }
+      });
+
       mapa.addLayer({
         id: 'puestos-relleno',
         type: 'fill',
@@ -1363,7 +1670,8 @@ function App() {
             if (
                 modoRef.current !== 'ninguno' ||
                 arrastreRef.current ||
-                ignorarClickRef.current
+                ignorarClickRef.current ||
+                Date.now() < ignorarClickContextualRef.current
             ) {
               return;
             }
@@ -1401,7 +1709,8 @@ function App() {
             if (
                 modoRef.current !== 'ninguno' ||
                 arrastreRef.current ||
-                ignorarClickRef.current
+                ignorarClickRef.current ||
+                Date.now() < ignorarClickContextualRef.current
             ) {
               return;
             }
@@ -1434,7 +1743,8 @@ function App() {
         if (
             modoRef.current !== 'ninguno' ||
             arrastreRef.current ||
-            ignorarClickRef.current
+            ignorarClickRef.current ||
+            Date.now() < ignorarClickContextualRef.current
         ) {
           return;
         }
@@ -1566,6 +1876,8 @@ function App() {
           return false;
         }
 
+        if (arrastreRef.current) return false;
+        comenzarGrupo('division');
         arrastreRef.current = {
           cuadraId: props.cuadraId,
           anteriorId: props.anteriorId,
@@ -1591,6 +1903,7 @@ function App() {
         if (!arrastreRef.current) return;
 
         arrastreRef.current = null;
+        finalizarGrupo('division');
 
         mapa.dragPan.enable();
 
@@ -1619,6 +1932,7 @@ function App() {
           'mousedown',
           'divisiones-hitbox',
           e => {
+            if (e.originalEvent.button !== 0) return;
             if (
                 empezar(
                     e.features?.[0]?.properties as
@@ -1677,6 +1991,12 @@ function App() {
       mapa.on('touchend', terminar);
       mapa.on('touchcancel', terminar);
       mapa.on('mouseout', terminar);
+      window.addEventListener('mouseup', terminar);
+      window.addEventListener('blur', terminar);
+      mapa.once('remove', () => {
+        window.removeEventListener('mouseup', terminar);
+        window.removeEventListener('blur', terminar);
+      });
 
       // ---------------------------------------
       // CENTRAR EN TIANGUIS GUARDADO
@@ -1712,6 +2032,7 @@ function App() {
     // ---------------------------------------
 
     mapa.on('click', e => {
+      if (Date.now() < ignorarClickContextualRef.current) return;
       if (ignorarClickRef.current) {
         ignorarClickRef.current = false;
         return;
@@ -1768,7 +2089,7 @@ function App() {
         const id =
             `C${++numeroCuadraRef.current}`;
 
-        setProyecto(anterior => ({
+        cambiarProyecto(anterior => ({
           ...anterior,
 
           cuadras: [
@@ -1788,6 +2109,7 @@ function App() {
               anchoCentral: 1.1,
               guiasManuales: null,
               modoCentral: 'doble',
+              carrilesDesactivados: [],
               puestos: []
             }
           ]
@@ -1815,6 +2137,12 @@ function App() {
     });
 
     return () => {
+      cancelarPulsacion();
+      superficie.removeEventListener('touchstart', iniciarPulsacion);
+      superficie.removeEventListener('touchmove', moverPulsacion);
+      superficie.removeEventListener('touchend', finalizarPulsacion);
+      superficie.removeEventListener('touchcancel', finalizarPulsacion);
+      superficie.removeEventListener('click', evitarClickPosterior, true);
       observer.disconnect();
 
       marcadoresRef.current.forEach(
@@ -2019,6 +2347,25 @@ function App() {
     // TODOS LOS PUESTOS
     // ---------------------------------------
 
+    const areasCuadras = proyecto.cuadras.map(c => {
+      const g = obtenerGuias(c, anchoCalle);
+      const a = seccion(g, 0, c.anchoPerimetral, c.anchoCentral);
+      const b = seccion(g, 1, c.anchoPerimetral, c.anchoCentral);
+      return turf.polygon([[a['Perimetral A'][0], b['Perimetral A'][0],
+        b['Perimetral B'][1], a['Perimetral B'][1], a['Perimetral A'][0]]], { cuadraId: c.id });
+    });
+    poner('cuadras-hitbox', turf.featureCollection(areasCuadras));
+
+    const areasCarriles = proyecto.cuadras.flatMap(c => {
+      const g = obtenerGuias(c, anchoCalle);
+      return carrilesDe(c).map(carril => {
+        const figura = poligonoParte(c, g, { id: '', carril, desde: 0, hasta: 1 });
+        figura.properties = { cuadraId: c.id, carril };
+        return figura;
+      });
+    });
+    poner('carriles-hitbox', turf.featureCollection(areasCarriles));
+
     const figuras =
         proyecto.cuadras.flatMap(c => {
           const g = obtenerGuias(
@@ -2198,6 +2545,7 @@ function App() {
         ).geometry.coordinates
     );
 
+    let popup: Popup | null = null;
     const pin = new Marker({
       color: '#287FC0'
     })
@@ -2232,7 +2580,8 @@ function App() {
               datos
           );
 
-          new Popup({
+          popup?.remove();
+          popup = new Popup({
             offset: 25
           })
               .setLngLat(p)
@@ -2244,6 +2593,7 @@ function App() {
     pinRef.current = pin;
 
     return () => {
+      popup?.remove();
       pin.remove();
     };
 
@@ -2263,6 +2613,7 @@ function App() {
     actualizarCuadra(
         id,
         c => {
+          if (!carrilesDe(c).includes(carril)) return c;
           const ocupados = c.puestos
               .flatMap(
                   p => piezasOcupando(p, carril)
@@ -2404,20 +2755,65 @@ function App() {
   // ELIMINAR PUESTOS SELECCIONADOS
   // ------------------------------------------------
 
+  function eliminarCarril(id: string, carril: CarrilBase) {
+    const c = proyecto.cuadras.find(x => x.id === id);
+    if (!c || !carrilesDe(c).includes(carril)) return;
+    setMenuContextual(null);
+    const afectados = c.puestos.filter(p => piezasOcupando(p, carril).length > 0);
+    const cruzados = afectados.filter(p => piezas(p).some(x => x.carril !== carril));
+    const detalle = cruzados.length
+        ? ` ${cruzados.length} puesto(s) fusionado(s) también ocupan otra fila: ` +
+          'se recuperarán como puestos independientes las partes de la fila conservada.'
+        : '';
+    if (!window.confirm(`¿Eliminar ${carril} de la cuadra ${c.id}? ` +
+        `Se eliminarán los espacios de ${afectados.length} puesto(s) en este carril.` + detalle)) return;
+    actualizarCuadra(id, actual => ({
+      ...actual,
+      carrilesDesactivados: [...new Set([...actual.carrilesDesactivados, carril])],
+      puestos: puestosSinCarril(actual.puestos, carril)
+    }));
+    setSeleccionados([]);
+    setMensaje(`Carril ${carril} eliminado. Puedes restaurarlo vacío desde el panel.`);
+  }
+
+  function restaurarCarril(id: string, carril: CarrilBase) {
+    actualizarCuadra(id, c => ({
+      ...c,
+      carrilesDesactivados: c.carrilesDesactivados.filter(x => x !== carril)
+    }));
+    setMenuContextual(null);
+    setMensaje(`Carril ${carril} restaurado, sin puestos.`);
+  }
+
+  function eliminarCuadra(id: string) {
+    if (modoRef.current !== 'ninguno' || formularioAbierto) return;
+    const c = proyectoRef.current.cuadras.find(x => x.id === id);
+    if (!c) return;
+    setMenuContextual(null);
+    if (!window.confirm(`¿Eliminar la cuadra ${c.id} completa? Se eliminarán sus ${c.puestos.length} puestos, carriles y guías. Puedes deshacer esta operación.`)) return;
+    cambiarProyecto(p => ({ ...p, cuadras: p.cuadras.filter(x => x.id !== id) }));
+    setCuadraId(actual => actual === id ? proyectoRef.current.cuadras[0]?.id ?? null : actual);
+    setSeleccionados([]);
+    setMensaje(`Cuadra ${id} eliminada. Puedes deshacer el cambio.`);
+  }
+
+  function eliminarTianguis() {
+    if (modoRef.current !== 'ninguno' || formularioAbierto) return;
+    const actual = proyectoRef.current;
+    if (!actual.tianguis) return;
+    const cantidad = actual.cuadras.reduce((n, c) => n + c.puestos.length, 0);
+    if (!window.confirm(`¿Eliminar el tianguis «${actual.tianguis.nombre}», sus ${actual.cuadras.length} cuadras y ${cantidad} puestos? Puedes deshacer esta operación.`)) return;
+    cambiarProyecto(() => ({ tianguis: null, cuadras: [] }));
+    setCuadraId(null);
+    setSeleccionados([]);
+    setMenuContextual(null);
+    setMensaje('Tianguis eliminado. Puedes deshacer el cambio.');
+  }
+
   function eliminarSeleccionados() {
     if (
         !cuadraActual ||
         !seleccionados.length
-    ) {
-      return;
-    }
-
-    if (
-        seleccionados.length > 1 &&
-        !window.confirm(
-            `¿Eliminar los ${seleccionados.length} ` +
-            'puestos seleccionados?'
-        )
     ) {
       return;
     }
@@ -2437,7 +2833,7 @@ function App() {
 
     setMensaje(
         'Puestos eliminados. ' +
-        'Los huecos permanecen libres.'
+        'Los huecos permanecen libres. Puedes deshacer el cambio.'
     );
   }
 
@@ -2476,6 +2872,9 @@ function App() {
         c => ({
           ...c,
           modoCentral: nuevo,
+          // El cambio de modalidad vuelve a habilitar sus filas centrales.
+          // Los laterales desactivados permanecen desactivados.
+          carrilesDesactivados: c.carrilesDesactivados.filter(x => !esCentral(x)),
 
           puestos: c.puestos.filter(
               p => !esCentral(p.carril)
@@ -2797,6 +3196,13 @@ function App() {
               }
           );
 
+          el.addEventListener('contextmenu', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            abrirMenuContextual({ x: e.clientX, y: e.clientY,
+              cuadraId: c.id, puestoId: null, carriles: [carril] });
+          });
+
           el.addEventListener(
               'click',
               e => {
@@ -2928,7 +3334,7 @@ function App() {
       return;
     }
 
-    setProyecto(p => ({
+    cambiarProyecto(p => ({
       ...p,
 
       tianguis: {
@@ -3037,6 +3443,20 @@ function App() {
   // INTERFAZ
   // ------------------------------------------------
 
+  const estiloOpcionMenu = {
+    display: 'block',
+    width: '100%',
+    padding: '9px',
+    margin: 0,
+    border: 0,
+    borderRadius: 4,
+    background: 'transparent',
+    color: '#222',
+    textAlign: 'left' as const,
+    cursor: 'pointer',
+    fontSize: 13
+  };
+
   const inputStyle = {
     width: '100%',
     padding: 8,
@@ -3053,6 +3473,20 @@ function App() {
         <aside className="panel-laboratorio">
           <h2>Marchantitos</h2>
           <p>Editor de tianguis y puestos</p>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" style={{ flex: 1 }}
+                title="Deshacer (Ctrl/⌘ + Z)" aria-label="Deshacer"
+                disabled={!historial.deshacer || modo !== 'ninguno' || formularioAbierto}
+                onClick={() => navegarHistorial('deshacer')}>
+              ↶ Deshacer
+            </button>
+            <button type="button" style={{ flex: 1 }}
+                title="Rehacer (Ctrl + Y o Ctrl/⌘ + Shift + Z)" aria-label="Rehacer"
+                disabled={!historial.rehacer || modo !== 'ninguno' || formularioAbierto}
+                onClick={() => navegarHistorial('rehacer')}>
+              ↷ Rehacer
+            </button>
+          </div>
 
           <h4>1. Tianguis</h4>
 
@@ -3082,6 +3516,10 @@ function App() {
 
                 <button onClick={editarDatos}>
                   Editar datos
+                </button>
+                <button disabled={modo !== 'ninguno' || formularioAbierto}
+                    style={{ color: '#B42318' }} onClick={eliminarTianguis}>
+                  Eliminar tianguis
                 </button>
               </>
           )}
@@ -3168,6 +3606,11 @@ function App() {
                   3. Configuración de {cuadraActual.id}
                 </h4>
 
+                <button disabled={modo !== 'ninguno' || formularioAbierto}
+                    style={{ color: '#B42318' }} onClick={() => eliminarCuadra(cuadraActual.id)}>
+                  Eliminar cuadra completa
+                </button>
+
                 <label>Tipo de calle</label>
 
                 <select
@@ -3209,6 +3652,7 @@ function App() {
                     max="12"
                     step="1"
                     value={cuadraActual.recorte}
+                    onPointerDown={() => comenzarGrupo('slider')}
                     onChange={e =>
                         actualizarCuadra(
                             cuadraActual.id,
@@ -3235,6 +3679,7 @@ function App() {
                     max="3"
                     step="0.1"
                     value={cuadraActual.anchoPerimetral}
+                    onPointerDown={() => comenzarGrupo('slider')}
                     onChange={e =>
                         actualizarCuadra(
                             cuadraActual.id,
@@ -3261,6 +3706,7 @@ function App() {
                     max="2"
                     step="0.1"
                     value={cuadraActual.anchoCentral}
+                    onPointerDown={() => comenzarGrupo('slider')}
                     onChange={e =>
                         actualizarCuadra(
                             cuadraActual.id,
@@ -3339,7 +3785,7 @@ function App() {
 
                 <h4>5. Agregar puestos</h4>
 
-                {carrilesDe(cuadraActual).map(
+                {carrilesConfigurados(cuadraActual).map(
                     carril => (
                         <div
                             key={carril}
@@ -3356,6 +3802,7 @@ function App() {
                         height: 12,
                         borderRadius: 2,
                         background: COLORES[carril],
+                        opacity: carrilesDe(cuadraActual).includes(carril) ? 1 : 0.35,
                         flexShrink: 0
                       }}
                   />
@@ -3367,28 +3814,28 @@ function App() {
                               }}
                           >
                     {carril}
-                            {' ('}
-                            {cuadraActual.puestos.filter(
-                                p => p.carril === carril
-                            ).length}
-                            {')'}
+                            {carrilesDe(cuadraActual).includes(carril)
+                                ? ` (${cuadraActual.puestos.filter(
+                                    p => piezasOcupando(p, carril).length > 0
+                                  ).length})`
+                                : ' (eliminado)'}
                   </span>
 
-                          <button
-                              style={{
-                                width: 35,
-                                margin: 0,
-                                padding: 5
-                              }}
-                              onClick={() =>
-                                  agregarPuesto(
-                                      cuadraActual.id,
-                                      carril
-                                  )
-                              }
-                          >
-                            +
-                          </button>
+                          {carrilesDe(cuadraActual).includes(carril) ? (
+                              <button
+                                  style={{ width: 35, margin: 0, padding: 5 }}
+                                  onClick={() => agregarPuesto(cuadraActual.id, carril)}
+                              >
+                                +
+                              </button>
+                          ) : (
+                              <button
+                                  style={{ width: 'auto', margin: 0, padding: 5 }}
+                                  onClick={() => restaurarCarril(cuadraActual.id, carril)}
+                              >
+                                Restaurar
+                              </button>
+                          )}
                         </div>
                     )
                 )}
@@ -3396,6 +3843,11 @@ function App() {
                 <hr />
 
                 <h4>6. Seleccionar y fusionar</h4>
+
+                <p className="nota">
+                  Clic derecho o pulsación prolongada sobre un puesto o carril
+                  para abrir las opciones de edición.
+                </p>
 
                 <p className="nota">
                   Clic para seleccionar uno.
@@ -3603,6 +4055,91 @@ function App() {
             {mensaje}
           </p>
         </aside>
+
+        {/* MENÚ CONTEXTUAL DEL EDITOR */}
+        {menuContextual && cuadraActual?.id === menuContextual.cuadraId && (
+            <div
+                ref={menuRef}
+                tabIndex={-1}
+                role="group"
+                aria-label="Opciones de edición del mapa"
+                onContextMenu={e => e.preventDefault()}
+                style={{
+                  position: 'fixed',
+                  left: menuContextual.x,
+                  top: menuContextual.y,
+                  zIndex: 90,
+                  width: 250,
+                  maxWidth: 'calc(100vw - 16px)',
+                  maxHeight: 'calc(100vh - 16px)',
+                  overflowY: 'auto',
+                  boxSizing: 'border-box',
+                  padding: 6,
+                  background: '#fff',
+                  color: '#222',
+                  border: '1px solid #D1D5DB',
+                  borderRadius: 8,
+                  boxShadow: '0 5px 20px #0003',
+                  fontSize: 13,
+                  outline: 'none'
+                }}
+            >
+              <div style={{ padding: '7px 9px', fontWeight: 600, color: '#475569' }}>
+                {menuContextual.puestoId
+                    ? (seleccionados.length > 1
+                        ? `${seleccionados.length} puestos seleccionados`
+                        : `Puesto ${menuContextual.puestoId}`)
+                    : (menuContextual.carriles.join(' / ') || 'Cuadra')}
+                {' · '}{cuadraActual.id}
+              </div>
+              {menuContextual.puestoId && seleccionados.length >= 2 && (
+                  <button
+                      disabled={!comprobacion.valido}
+                      title={comprobacion.razon}
+                      style={{ ...estiloOpcionMenu, opacity: comprobacion.valido ? 1 : 0.45,
+                        cursor: comprobacion.valido ? 'pointer' : 'not-allowed' }}
+                      onClick={() => { setMenuContextual(null); fusionarSeleccionados(); }}
+                  >Fusionar {seleccionados.length} puestos</button>
+              )}
+              {menuContextual.puestoId && seleccionados.length === 1 && puestosElegidos[0]?.partes && (
+                  <button style={estiloOpcionMenu}
+                      onClick={() => { setMenuContextual(null); separarFusionado(); }}>
+                    Separar puesto fusionado
+                  </button>
+              )}
+              {menuContextual.puestoId && seleccionados.length > 0 && (
+                  <button style={{ ...estiloOpcionMenu, color: '#B42318' }}
+                      onClick={() => { setMenuContextual(null); eliminarSeleccionados(); }}>
+                    Eliminar {seleccionados.length === 1 ? 'puesto' : `${seleccionados.length} puestos`}
+                  </button>
+              )}
+              {menuContextual.puestoId && <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />}
+              {menuContextual.carriles.map(carril => (
+                  <div key={carril}>
+                    <button style={estiloOpcionMenu}
+                        onClick={() => {
+                          agregarPuesto(menuContextual.cuadraId, carril);
+                          setMenuContextual(null);
+                        }}>
+                      Agregar puesto · {carril}
+                    </button>
+                    <button style={{ ...estiloOpcionMenu, color: '#B42318' }}
+                        onClick={() => eliminarCarril(menuContextual.cuadraId, carril)}>
+                      Eliminar carril · {carril}
+                    </button>
+                  </div>
+              ))}
+              <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
+              <button style={{ ...estiloOpcionMenu, color: '#B42318' }}
+                  onClick={() => eliminarCuadra(menuContextual.cuadraId)}>
+                Eliminar cuadra completa
+              </button>
+              <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
+              <button style={estiloOpcionMenu} onClick={() => setMenuContextual(null)}>
+                Cerrar menú
+              </button>
+            </div>
+        )}
 
         {/* FORMULARIO DEL TIANGUIS */}
 
