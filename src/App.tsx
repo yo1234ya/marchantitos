@@ -19,8 +19,8 @@ type Linea = [Coordenada, Coordenada];
 type Guias = { a: Linea; b: Linea };
 type Tramo = { inicio: Coordenada; fin: Coordenada };
 type TipoCalle = 'local' | 'secundaria' | 'principal';
-type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra';
-type ModoCentral = 'doble' | 'sencilla';
+type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra' | 'irregular';
+type ModoCentral = 'doble' | 'sencilla' | 'ninguna';
 
 type CarrilBase =
     | 'Perimetral A'
@@ -29,7 +29,7 @@ type CarrilBase =
     | 'Central sencilla'
     | 'Perimetral B';
 
-type Carril = CarrilBase | 'Central fusionado';
+type Carril = CarrilBase | 'Central fusionado' | 'Irregular';
 
 type Parte = {
   id: string;
@@ -44,6 +44,8 @@ type Puesto = {
   desde: number;
   hasta: number;
   partes?: Parte[];
+  // Los puestos irregulares no dependen de las guías ni de los carriles.
+  vertices?: Coordenada[];
 };
 
 type Cuadra = {
@@ -72,6 +74,7 @@ type Tianguis = {
 type Proyecto = {
   tianguis: Tianguis | null;
   cuadras: Cuadra[];
+  anchoVisual?: number;
 };
 
 type Arrastre = {
@@ -111,6 +114,7 @@ const COLORES: Record<Carril, string> = {
   'Central B': '#957CC6',
   'Central sencilla': '#658DBB',
   'Central fusionado': '#397EAF',
+  'Irregular': '#CF7298',
   'Perimetral B': '#E5AE62'
 };
 
@@ -169,14 +173,19 @@ function cargarProyecto(): Proyecto {
 
     return {
       tianguis: dato.tianguis ?? null,
+      anchoVisual: typeof dato.anchoVisual === 'number' && Number.isFinite(dato.anchoVisual)
+          ? Math.max(1, Math.min(3, dato.anchoVisual)) : 1.75,
 
       cuadras: dato.cuadras.map(c => ({
         ...c,
 
         modoCentral:
-            c.modoCentral === 'sencilla'
-                ? 'sencilla'
+            c.modoCentral === 'sencilla' || c.modoCentral === 'ninguna'
+                ? c.modoCentral
                 : 'doble',
+
+        // Mantiene la geometría de proyectos anteriores sin mostrar el control.
+        recorte: Number.isFinite(c.recorte) ? c.recorte : 0,
 
         guiasManuales: c.guiasManuales ?? null,
 
@@ -352,7 +361,7 @@ function seccion(
     f: number,
     per: number,
     central: number
-): Record<Carril, Linea> {
+): Record<Exclude<Carril, 'Irregular'>, Linea> {
   const a = interpolar(g.a, f);
   const b = interpolar(g.b, f);
 
@@ -418,6 +427,7 @@ function seccion(
 }
 
 function carrilesConfigurados(c: Cuadra): CarrilBase[] {
+  if (c.modoCentral === 'ninguna') return ['Perimetral A', 'Perimetral B'];
   return c.modoCentral !== 'sencilla'
       ? [
         'Perimetral A',
@@ -441,7 +451,8 @@ function carrilesDe(c: Cuadra): CarrilBase[] {
 function esCentral(c: Carril): boolean {
   return (
       c !== 'Perimetral A' &&
-      c !== 'Perimetral B'
+      c !== 'Perimetral B' &&
+      c !== 'Irregular'
   );
 }
 
@@ -450,6 +461,7 @@ function esCentral(c: Carril): boolean {
 // --------------------------------------------------
 
 function piezas(p: Puesto): Parte[] {
+  if (p.carril === 'Irregular') return [];
   return p.partes?.length
       ? p.partes
       : [{
@@ -562,6 +574,10 @@ function validarFusion(
     };
   }
 
+  if (elegidos.some(p => p.carril === 'Irregular')) {
+    return { valido: false, razon: 'Los puestos irregulares se editan mediante sus vértices y no se fusionan con puestos de carril.', partes: [] };
+  }
+
   const todas = elegidos.flatMap(piezas);
 
   const vistos = new Set<number>([0]);
@@ -637,6 +653,7 @@ function figuraPuesto(
     g: Guias,
     p: Puesto
 ) {
+  if (p.carril === 'Irregular' && p.vertices) return poligono(p.vertices);
   const partes = piezas(p);
 
   const poligonos = partes.map(
@@ -699,6 +716,56 @@ function comprobarSolapes(
   }
 
   return false;
+}
+
+// --------------------------------------------------
+// PUESTOS IRREGULARES: GEOMETRÍA Y VALIDACIÓN
+// --------------------------------------------------
+
+function validarVerticesIrregulares(vertices: Coordenada[]): string | null {
+  if (vertices.length < 3) return 'Marca al menos tres vértices.';
+  if (new Set(vertices.map(v => v.join(','))).size !== vertices.length) {
+    return 'No repitas vértices. Usa «Cerrar puesto» para cerrar el polígono.';
+  }
+  try {
+    const figura = poligono(vertices);
+    if (turf.kinks(figura).features.length) return 'Los lados del puesto no pueden cruzarse.';
+    if (turf.area(figura) < 0.01) return 'El polígono debe tener una superficie válida.';
+    return null;
+  } catch {
+    return 'No se pudo construir el polígono. Revisa sus vértices.';
+  }
+}
+
+// Comprueba también los puestos de otras cuadras. Compartir un borde sí se permite.
+function conflictoIrregular(proyecto: Proyecto, ancho: number): string | null {
+  if (!proyecto.cuadras.some(c => c.puestos.some(p => p.carril === 'Irregular'))) return null;
+  try {
+    const figuras = proyecto.cuadras.flatMap(c => {
+      const g = obtenerGuias(c, ancho);
+      return c.puestos.map(p => {
+        const figura = figuraPuesto(c, g, p);
+        return { p, figura, caja: turf.bbox(figura) };
+      });
+    });
+    for (let i = 0; i < figuras.length; i++) {
+      const a = figuras[i];
+      if (a.p.carril !== 'Irregular') continue;
+      for (let j = 0; j < figuras.length; j++) {
+        const b = figuras[j];
+        if (i === j || (b.p.carril === 'Irregular' && j < i)) continue;
+        if (a.caja[2] <= b.caja[0] || b.caja[2] <= a.caja[0] ||
+            a.caja[3] <= b.caja[1] || b.caja[3] <= a.caja[1]) continue;
+        const interseccion = turf.intersect(turf.featureCollection([a.figura, b.figura]));
+        if (interseccion && turf.area(interseccion) > 0.001) {
+          return `El cambio solaparía los puestos ${a.p.id} y ${b.p.id}. Ajusta su posición.`;
+        }
+      }
+    }
+    return null;
+  } catch {
+    return 'No se pudo comprobar la geometría de los puestos. No se aplicó el cambio.';
+  }
 }
 
 // --------------------------------------------------
@@ -776,8 +843,7 @@ function App() {
   const [zoom, setZoom] = useState(17);
 
   // Calles
-  const [anchoCalle, setAnchoCalle] =
-      useState(1.75);
+  const anchoCalle = proyecto.anchoVisual ?? 1.75;
 
   const [
     zoomProporcional,
@@ -799,6 +865,8 @@ function App() {
 
   const primerPuntoRef =
       useRef<Coordenada | null>(null);
+
+  const cuadraIrregularRef = useRef<string | null>(null);
 
   const originalesRef =
       useRef<Record<string, unknown>>({});
@@ -990,6 +1058,7 @@ function App() {
   // no se ejecutan efectos secundarios dentro de actualizadores de React.
   function publicarProyecto(nuevo: Proyecto) {
     proyectoRef.current = nuevo;
+    anchoRef.current = nuevo.anchoVisual ?? 1.75;
     setProyecto(nuevo);
   }
 
@@ -1024,13 +1093,19 @@ function App() {
   function cambiarProyecto(editar: (p: Proyecto) => Proyecto) {
     const anterior = proyectoRef.current;
     const nuevo = editar(anterior);
-    if (nuevo === anterior || JSON.stringify(nuevo) === JSON.stringify(anterior)) return;
+    if (nuevo === anterior || JSON.stringify(nuevo) === JSON.stringify(anterior)) return false;
+    const conflicto = conflictoIrregular(nuevo, nuevo.anchoVisual ?? 1.75);
+    if (conflicto) {
+      setMensaje(conflicto);
+      return false;
+    }
     if (!grupoRef.current) registrarAnterior(anterior);
     publicarProyecto(nuevo);
+    return true;
   }
 
   function actualizarCuadra(id: string, editar: (c: Cuadra) => Cuadra) {
-    cambiarProyecto(p => ({
+    return cambiarProyecto(p => ({
       ...p,
       cuadras: p.cuadras.map(c => c.id === id ? editar(c) : c)
     }));
@@ -2043,7 +2118,7 @@ function App() {
         e.lngLat.lat
       ];
 
-      if (modoRef.current === 'perimetro') {
+      if (modoRef.current === 'perimetro' || modoRef.current === 'irregular') {
         const nuevos = [
           ...verticesRef.current,
           p
@@ -2054,7 +2129,9 @@ function App() {
 
         setMensaje(
             `${nuevos.length} vértices. ` +
-            'Pulsa «Cerrar perímetro» al terminar.'
+            (modoRef.current === 'irregular'
+                ? 'Pulsa «Cerrar puesto» al terminar.'
+                : 'Pulsa «Cerrar perímetro» al terminar.')
         );
       }
 
@@ -2104,7 +2181,7 @@ function App() {
               },
 
               tipoCalle: 'local',
-              recorte: 6,
+              recorte: 0,
               anchoPerimetral: 2,
               anchoCentral: 1.1,
               guiasManuales: null,
@@ -2270,7 +2347,8 @@ function App() {
 
         vertices.length >= 2
             ? turf.featureCollection([
-              turf.lineString(vertices)
+              turf.lineString(modo === 'irregular' && vertices.length >= 3
+                    ? [...vertices, vertices[0]] : vertices)
             ])
             : turf.featureCollection([])
     );
@@ -2803,7 +2881,7 @@ function App() {
     if (!actual.tianguis) return;
     const cantidad = actual.cuadras.reduce((n, c) => n + c.puestos.length, 0);
     if (!window.confirm(`¿Eliminar el tianguis «${actual.tianguis.nombre}», sus ${actual.cuadras.length} cuadras y ${cantidad} puestos? Puedes deshacer esta operación.`)) return;
-    cambiarProyecto(() => ({ tianguis: null, cuadras: [] }));
+    cambiarProyecto(p => ({ tianguis: null, cuadras: [], anchoVisual: p.anchoVisual }));
     setCuadraId(null);
     setSeleccionados([]);
     setMenuContextual(null);
@@ -2887,7 +2965,9 @@ function App() {
     setMensaje(
         nuevo === 'doble'
             ? 'Dos filas centrales.'
-            : 'Fila central sencilla de ancho completo.'
+            : nuevo === 'sencilla'
+                ? 'Fila central sencilla de ancho completo.'
+                : 'Sin filas centrales.'
     );
   }
 
@@ -2947,7 +3027,7 @@ function App() {
         seleccionados
     );
 
-    actualizarCuadra(
+    const aplicado = actualizarCuadra(
         cuadraActual.id,
         c => ({
           ...c,
@@ -2961,6 +3041,8 @@ function App() {
           ]
         })
     );
+
+    if (!aplicado) return;
 
     setSeleccionados([
       nuevo.id
@@ -3002,7 +3084,7 @@ function App() {
         })
     );
 
-    actualizarCuadra(
+    const aplicado = actualizarCuadra(
         cuadraActual.id,
         c => ({
           ...c,
@@ -3016,6 +3098,8 @@ function App() {
           ]
         })
     );
+
+    if (!aplicado) return;
 
     setSeleccionados([]);
 
@@ -3105,7 +3189,7 @@ function App() {
         marker.on('dragend', () => {
           const p = marker.getLngLat();
 
-          actualizarCuadra(
+          const aplicado = actualizarCuadra(
               c.id,
               actual => {
                 const prev = obtenerGuias(
@@ -3136,10 +3220,54 @@ function App() {
                 };
               }
           );
+          if (!aplicado) marker.setLngLat(g[lado][extremo]);
         });
 
         nuevos.push(marker);
       }
+    }
+
+    // ---------------------------------------
+    // VÉRTICES DEL PUESTO IRREGULAR SELECCIONADO
+    // ---------------------------------------
+    const irregular = seleccionados.length === 1
+        ? c.puestos.find(p => p.id === seleccionados[0] && p.carril === 'Irregular')
+        : undefined;
+    if (irregular?.vertices) {
+      const idPuesto = irregular.id;
+      irregular.vertices.forEach((vertice, indice) => {
+        const el = document.createElement('div');
+        el.title = `Mover vértice ${indice + 1} del puesto ${idPuesto}`;
+        Object.assign(el.style, {
+          width: '14px', height: '14px', borderRadius: '50%',
+          background: '#fff', border: '3px solid #B94B7D',
+          boxShadow: '0 1px 5px #0006', cursor: 'grab', zIndex: '2'
+        });
+        const marker = new Marker({ element: el, draggable: true, anchor: 'center' })
+            .setLngLat(vertice).addTo(m);
+        marker.on('dragend', () => {
+          const actual = proyectoRef.current.cuadras.find(x => x.id === c.id)
+              ?.puestos.find(p => p.id === idPuesto);
+          if (!actual?.vertices) return;
+          const punto = marker.getLngLat();
+          const verticesNuevos: Coordenada[] = actual.vertices.map((v, i) =>
+              i === indice ? [punto.lng, punto.lat] : v);
+          const error = validarVerticesIrregulares(verticesNuevos);
+          if (error) {
+            marker.setLngLat(actual.vertices[indice]);
+            setMensaje(error);
+            return;
+          }
+          const aplicado = actualizarCuadra(c.id, cuadra => ({
+            ...cuadra,
+            puestos: cuadra.puestos.map(p => p.id === idPuesto
+                ? { ...p, vertices: verticesNuevos } : p)
+          }));
+          if (!aplicado) marker.setLngLat(actual.vertices[indice]);
+          else setMensaje('Vértice ajustado. Puedes deshacer el cambio.');
+        });
+        nuevos.push(marker);
+      });
     }
 
     // ---------------------------------------
@@ -3245,12 +3373,60 @@ function App() {
     listo,
     cuadraActual,
     anchoCalle,
-    modo
+    modo,
+    seleccionados
   ]);
 
   // ------------------------------------------------
   // DIBUJAR PERÍMETRO
   // ------------------------------------------------
+
+  function comenzarPuestoIrregular(id: string) {
+    if (!listo || modoRef.current !== 'ninguno' || formularioAbierto ||
+        !proyectoRef.current.cuadras.some(c => c.id === id)) return;
+    setMenuContextual(null);
+    setCuadraId(id);
+    setSeleccionados([]);
+    cuadraIrregularRef.current = id;
+    verticesRef.current = [];
+    setVertices([]);
+    modoRef.current = 'irregular';
+    setModo('irregular');
+    mapaRef.current?.getCanvas().style.setProperty('cursor', 'crosshair');
+    setMensaje('Marca el contorno del puesto con al menos tres vértices y pulsa «Cerrar puesto».');
+  }
+
+  function quitarUltimoVertice() {
+    const nuevos = verticesRef.current.slice(0, -1);
+    verticesRef.current = nuevos;
+    setVertices(nuevos);
+    setMensaje(`${nuevos.length} vértices. Continúa el trazado o pulsa «Cerrar puesto».`);
+  }
+
+  function cerrarPuestoIrregular() {
+    const cid = cuadraIrregularRef.current;
+    if (modoRef.current !== 'irregular' || !cid ||
+        !proyectoRef.current.cuadras.some(c => c.id === cid)) return;
+    const verticesNuevos = verticesRef.current.map(v => [...v] as Coordenada);
+    const error = validarVerticesIrregulares(verticesNuevos);
+    if (error) { setMensaje(error); return; }
+    const nuevo: Puesto = {
+      id: `P${numeroPuestoRef.current + 1}`, carril: 'Irregular',
+      desde: 0, hasta: 1, vertices: verticesNuevos
+    };
+    const aplicado = actualizarCuadra(cid, c => ({ ...c, puestos: [...c.puestos, nuevo] }));
+    if (!aplicado) return;
+    numeroPuestoRef.current++;
+    cuadraIrregularRef.current = null;
+    verticesRef.current = [];
+    setVertices([]);
+    modoRef.current = 'ninguno';
+    setModo('ninguno');
+    setCuadraId(cid);
+    setSeleccionados([nuevo.id]);
+    mapaRef.current?.getCanvas().style.setProperty('cursor', '');
+    setMensaje(`Puesto irregular ${nuevo.id} creado. Arrastra sus vértices para ajustar su forma.`);
+  }
 
   function comenzarPerimetro() {
     verticesRef.current = [];
@@ -3398,6 +3574,7 @@ function App() {
   }
 
   function cancelarDibujo() {
+    cuadraIrregularRef.current = null;
     modoRef.current = 'ninguno';
     setModo('ninguno');
 
@@ -3514,7 +3691,7 @@ function App() {
                   {proyecto.tianguis.cierre}
                 </p>
 
-                <button onClick={editarDatos}>
+                <button disabled={modo !== 'ninguno'} onClick={editarDatos}>
                   Editar datos
                 </button>
                 <button disabled={modo !== 'ninguno' || formularioAbierto}
@@ -3577,6 +3754,7 @@ function App() {
                 (c, i) => (
                     <button
                         key={c.id}
+                        disabled={modo !== 'ninguno'}
                         onClick={() => {
                           setCuadraId(c.id);
                           setSeleccionados([]);
@@ -3598,7 +3776,18 @@ function App() {
             )}
           </div>
 
-          {cuadraActual && (
+          {modo === 'irregular' && (
+              <>
+                <hr />
+                <h4>Dibujar puesto irregular · {cuadraIrregularRef.current}</h4>
+                <p className="nota">Marca los vértices en el mapa. Vértices: {vertices.length}</p>
+                <button disabled={vertices.length < 3} onClick={cerrarPuestoIrregular}>Cerrar puesto</button>
+                <button disabled={!vertices.length} onClick={quitarUltimoVertice}>Quitar último vértice</button>
+                <button onClick={cancelarDibujo}>Cancelar dibujo</button>
+              </>
+          )}
+
+          {cuadraActual && modo !== 'irregular' && (
               <>
                 <hr />
 
@@ -3641,33 +3830,6 @@ function App() {
                 </select>
 
                 <label>
-                  Recorte de esquinas:
-                  {' '}
-                  {cuadraActual.recorte}%
-                </label>
-
-                <input
-                    type="range"
-                    min="0"
-                    max="12"
-                    step="1"
-                    value={cuadraActual.recorte}
-                    onPointerDown={() => comenzarGrupo('slider')}
-                    onChange={e =>
-                        actualizarCuadra(
-                            cuadraActual.id,
-                            c => ({
-                              ...c,
-                              recorte: Number(
-                                  e.target.value
-                              ),
-                              guiasManuales: null
-                            })
-                        )
-                    }
-                />
-
-                <label>
                   Perimetrales:
                   {' '}
                   {cuadraActual.anchoPerimetral.toFixed(1)}
@@ -3706,6 +3868,7 @@ function App() {
                     max="2"
                     step="0.1"
                     value={cuadraActual.anchoCentral}
+                    disabled={cuadraActual.modoCentral === 'ninguna'}
                     onPointerDown={() => comenzarGrupo('slider')}
                     onChange={e =>
                         actualizarCuadra(
@@ -3740,6 +3903,13 @@ function App() {
                 </p>
 
                 <h4>4. Filas centrales</h4>
+
+                <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <input type="radio" name={`modo-${cuadraActual.id}`}
+                      checked={cuadraActual.modoCentral === 'ninguna'}
+                      onChange={() => cambiarModoCentral('ninguna')} />
+                  Sin filas centrales
+                </label>
 
                 <label
                     style={{
@@ -3784,6 +3954,10 @@ function App() {
                 <hr />
 
                 <h4>5. Agregar puestos</h4>
+                <button disabled={!listo || modo !== 'ninguno' || formularioAbierto}
+                    onClick={() => comenzarPuestoIrregular(cuadraActual.id)}>
+                  + Dibujar puesto irregular
+                </button>
 
                 {carrilesConfigurados(cuadraActual).map(
                     carril => (
@@ -3967,6 +4141,10 @@ function App() {
                     </>
                 )}
 
+                {seleccionados.length === 1 && puestosElegidos[0]?.carril === 'Irregular' && (
+                    <p className="nota">Arrastra los vértices rosas para modificar la forma del puesto irregular.</p>
+                )}
+
                 <p className="nota">
                   Las divisiones blancas entre
                   dos puestos simples se pueden
@@ -4035,12 +4213,12 @@ function App() {
               max="3"
               step="0.25"
               value={anchoCalle}
-              disabled={!zoomProporcional}
-              onChange={e =>
-                  setAnchoCalle(
-                      Number(e.target.value)
-                  )
-              }
+              disabled={!zoomProporcional || modo === 'irregular'}
+              onPointerDown={() => comenzarGrupo('slider')}
+              onChange={e => {
+                const ancho = Number(e.target.value);
+                cambiarProyecto(p => ({ ...p, anchoVisual: ancho }));
+              }}
           />
 
           <p className="nota">
@@ -4130,6 +4308,10 @@ function App() {
                   </div>
               ))}
               <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
+              <button style={estiloOpcionMenu}
+                  onClick={() => comenzarPuestoIrregular(menuContextual.cuadraId)}>
+                Dibujar puesto irregular
+              </button>
               <button style={{ ...estiloOpcionMenu, color: '#B42318' }}
                   onClick={() => eliminarCuadra(menuContextual.cuadraId)}>
                 Eliminar cuadra completa
