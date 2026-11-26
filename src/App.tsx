@@ -291,7 +291,7 @@ function poligono(vertices: Coordenada[]) {
 }
 
 function puntoMedio(l: Linea) {
-  return interpolar(l, 0.5);
+  return lerp(l[0], l[1], 0.5);
 }
 
 // --------------------------------------------------
@@ -356,74 +356,119 @@ function obtenerGuias(
 // DISTRIBUCIÓN DE CARRILES
 // --------------------------------------------------
 
-function seccion(
-    g: Guias,
-    f: number,
-    per: number,
-    central: number
-): Record<Exclude<Carril, 'Irregular'>, Linea> {
-  const a = interpolar(g.a, f);
-  const b = interpolar(g.b, f);
-
-  const rumbo = turf.bearing(
-      turf.point(a),
-      turf.point(b)
-  );
-
-  const total = turf.distance(
-      turf.point(a),
-      turf.point(b),
-      { units: 'meters' }
-  );
-
-  const mitad = total / 2;
-
-  const semiCentral = Math.min(
-      central,
-      total * 0.35
-  );
-
-  const punto = (m: number): Coordenada =>
-      coord(
-          turf.destination(
-              turf.point(a),
-              Math.abs(m),
-              rumbo + (m < 0 ? 180 : 0),
-              { units: 'meters' }
-          ).geometry.coordinates
-      );
-
+// Marco métrico local para una cuadra: X sigue el tramo original y Y
+// apunta a su derecha. A escala de una cuadra la aproximación es suficiente.
+function marcoCuadra(c: Cuadra) {
+  const origen = c.tramo.inicio;
+  const my = 111195;
+  const mx = my * Math.cos(origen[1] * Math.PI / 180);
+  const este = (c.tramo.fin[0] - origen[0]) * mx;
+  const norte = (c.tramo.fin[1] - origen[1]) * my;
+  const largo = Math.hypot(este, norte);
+  const ux = largo > 0 ? este / largo : 1;
+  const uy = largo > 0 ? norte / largo : 0;
   return {
-    'Perimetral A': [
-      punto(-per),
-      punto(0)
-    ],
-
-    'Central A': [
-      punto(mitad - semiCentral),
-      punto(mitad)
-    ],
-
-    'Central B': [
-      punto(mitad),
-      punto(mitad + semiCentral)
-    ],
-
-    'Central sencilla': [
-      punto(mitad - semiCentral),
-      punto(mitad + semiCentral)
-    ],
-
-    'Central fusionado': [
-      punto(mitad - semiCentral),
-      punto(mitad + semiCentral)
-    ],
-
-    'Perimetral B': [
-      punto(total),
-      punto(total + per)
-    ]
+    largo,
+    local(p: Coordenada): Coordenada {
+      const e = (p[0] - origen[0]) * mx;
+      const n = (p[1] - origen[1]) * my;
+      return [e * ux + n * uy, e * uy - n * ux];
+    },
+    global(p: Coordenada): Coordenada {
+      return [origen[0] + (p[0] * ux + p[1] * uy) / mx,
+        origen[1] + (p[0] * uy - p[1] * ux) / my];
+    }
   };
+}
+
+type CarrilGeometrico = Exclude<Carril, 'Irregular'>;
+type ExtremosCarril = { inicio: Linea; fin: Linea };
+
+function lerp(a: Coordenada, b: Coordenada, f: number): Coordenada {
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+}
+
+// Cada perimetral usa exclusivamente SU guía y su normal. Los centrales
+// mantienen estaciones longitudinales fijas del tramo original; las guías
+// se prolongan matemáticamente para calcular el centro, aunque una sea corta.
+function geometriaCarriles(c: Cuadra, g: Guias): Record<CarrilGeometrico, ExtremosCarril> {
+  const m = marcoCuadra(c);
+  const a: Linea = [m.local(g.a[0]), m.local(g.a[1])];
+  const b: Linea = [m.local(g.b[0]), m.local(g.b[1])];
+  const x0 = m.largo * c.recorte / 100;
+  const x1 = m.largo * (1 - c.recorte / 100);
+  const convertir = (l: Linea): Linea => [m.global(l[0]), m.global(l[1])];
+  const perimetral = (l: Linea, lado: -1 | 1): ExtremosCarril => {
+    const dx = l[1][0] - l[0][0], dy = l[1][1] - l[0][1];
+    const longitud = Math.hypot(dx, dy);
+    const nx = longitud > 1e-6 ? -dy / longitud : 0;
+    const ny = longitud > 1e-6 ? dx / longitud : 1;
+    const seccionLocal = (p: Coordenada): Linea => {
+      const exterior: Coordenada = [p[0] + lado * c.anchoPerimetral * nx,
+        p[1] + lado * c.anchoPerimetral * ny];
+      return convertir(lado === -1 ? [exterior, p] : [p, exterior]);
+    };
+    return { inicio: seccionLocal(l[0]), fin: seccionLocal(l[1]) };
+  };
+  const yEn = (l: Linea, x: number) => {
+    const dx = l[1][0] - l[0][0];
+    return Math.abs(dx) < 0.01 ? (l[0][1] + l[1][1]) / 2
+        : l[0][1] + (x - l[0][0]) * (l[1][1] - l[0][1]) / dx;
+  };
+  const centroEn = (x: number) => (yEn(a, x) + yEn(b, x)) / 2;
+  // Un ancho constante evita quiebres y mantiene las divisiones compartidas.
+  const semi = Math.min(c.anchoCentral, Math.max(0.01,
+      Math.min(yEn(b, x0) - yEn(a, x0), yEn(b, x1) - yEn(a, x1)) * 0.35));
+  const central = (izq: number, der: number): ExtremosCarril => {
+    const corte = (x: number): Linea => convertir([
+      [x, centroEn(x) + izq * semi], [x, centroEn(x) + der * semi]
+    ]);
+    return { inicio: corte(x0), fin: corte(x1) };
+  };
+  return {
+    'Perimetral A': perimetral(a, -1),
+    'Central A': central(-1, 0),
+    'Central B': central(0, 1),
+    'Central sencilla': central(-1, 1),
+    'Central fusionado': central(-1, 1),
+    'Perimetral B': perimetral(b, 1)
+  };
+}
+
+function seccion(c: Cuadra, g: Guias, f: number): Record<CarrilGeometrico, Linea> {
+  const geometria = geometriaCarriles(c, g);
+  const t = Math.max(0, Math.min(1, f));
+  return Object.fromEntries(Object.entries(geometria).map(([carril, e]) => [carril, [
+    lerp(e.inicio[0], e.fin[0], t), lerp(e.inicio[1], e.fin[1], t)
+  ]])) as Record<CarrilGeometrico, Linea>;
+}
+
+// Coordenada longitudinal de un punto, medida perpendicularmente a los cortes
+// de ese carril. Coincide con la fracción usada para construir los polígonos.
+function proyeccionCarril(c: Cuadra, g: Guias, carril: CarrilBase) {
+  const m = marcoCuadra(c);
+  const e = geometriaCarriles(c, g)[carril];
+  const a = m.local(e.inicio[0]), b = m.local(e.inicio[1]);
+  const fin = m.local(e.fin[0]);
+  const nx = b[1] - a[1], ny = a[0] - b[0];
+  const denominador = (fin[0] - a[0]) * nx + (fin[1] - a[1]) * ny;
+  const largo = Math.abs(denominador) / Math.max(1e-9, Math.hypot(nx, ny));
+  return { largo, fraccion(p: Coordenada) {
+    const q = m.local(p);
+    return Math.abs(denominador) < 1e-9 ? 0 :
+        ((q[0] - a[0]) * nx + (q[1] - a[1]) * ny) / denominador;
+  } };
+}
+
+// No permitir invertir una orilla o cruzar las dos guías. Acortarlas es válido.
+function guiasValidas(c: Cuadra, g: Guias): boolean {
+  const m = marcoCuadra(c);
+  const a = g.a.map(m.local), b = g.b.map(m.local);
+  if ([a, b].some(l => l[1][0] - l[0][0] < 0.5)) return false;
+  const y = (l: Coordenada[], x: number) => l[0][1] +
+      (x - l[0][0]) * (l[1][1] - l[0][1]) / (l[1][0] - l[0][0]);
+  return [m.largo * c.recorte / 100, m.largo * (1 - c.recorte / 100)]
+      .every(x => y(b, x) - y(a, x) >= 0.5);
 }
 
 function carrilesConfigurados(c: Cuadra): CarrilBase[] {
@@ -491,20 +536,9 @@ function puestosSinCarril(puestos: Puesto[], carril: CarrilBase): Puesto[] {
   });
 }
 
-function minimo(c: Cuadra): number {
-  const largo = turf.distance(
-      turf.point(c.tramo.inicio),
-      turf.point(c.tramo.fin),
-      { units: 'meters' }
-  );
-
-  return Math.min(
-      0.2,
-      Math.max(
-          0.005,
-          1.5 / Math.max(largo, 1)
-      )
-  );
+function minimo(c: Cuadra, g: Guias, carril: CarrilBase): number {
+  const largo = proyeccionCarril(c, g, carril).largo;
+  return Math.max(0.005, 1.5 / Math.max(largo, 0.001));
 }
 
 // --------------------------------------------------
@@ -623,19 +657,9 @@ function poligonoParte(
     g: Guias,
     p: Parte
 ) {
-  const a = seccion(
-      g,
-      p.desde,
-      c.anchoPerimetral,
-      c.anchoCentral
-  )[p.carril];
+  const a = seccion(c, g, p.desde)[p.carril];
 
-  const b = seccion(
-      g,
-      p.hasta,
-      c.anchoPerimetral,
-      c.anchoCentral
-  )[p.carril];
+  const b = seccion(c, g, p.hasta)[p.carril];
 
   return turf.polygon([
     [
@@ -766,6 +790,115 @@ function conflictoIrregular(proyecto: Proyecto, ancho: number): string | null {
   } catch {
     return 'No se pudo comprobar la geometría de los puestos. No se aplicó el cambio.';
   }
+}
+
+// Proyecta sobre el carril únicamente la intersección real con cada irregular.
+// Se reserva todo el ancho del carril en esos intervalos para que los puestos
+// regulares sigan siendo regulares. Un MultiPolygon conserva huecos separados.
+type Intervalo = { desde: number; hasta: number };
+function intervalosIrregulares(proyecto: Proyecto, c: Cuadra, g: Guias,
+    carril: CarrilBase): Intervalo[] {
+  const banda = poligonoParte(c, g, { id: '', carril, desde: 0, hasta: 1 });
+  const caja = turf.bbox(banda);
+  const proyeccion = proyeccionCarril(c, g, carril);
+  const resultado: Intervalo[] = [];
+  for (const cuadra of proyecto.cuadras) {
+    for (const p of cuadra.puestos) {
+      if (p.carril !== 'Irregular' || !p.vertices) continue;
+      const figura = poligono(p.vertices);
+      const b = turf.bbox(figura);
+      if (caja[2] <= b[0] || b[2] <= caja[0] || caja[3] <= b[1] || b[3] <= caja[1]) continue;
+      const inter = turf.intersect(turf.featureCollection([banda, figura]));
+      if (!inter || turf.area(inter) <= 1e-8) continue;
+      const componentes = inter.geometry.type === 'Polygon'
+          ? [inter.geometry.coordinates] : inter.geometry.coordinates;
+      for (const componente of componentes) {
+        const fracciones = componente[0].map(v => proyeccion.fraccion(coord(v)));
+        // Un milímetro de margen numérico evita solapes por redondeo en el borde.
+        const margen = 0.001 / Math.max(proyeccion.largo, 0.001);
+        const desde = Math.max(0, Math.min(...fracciones) - margen);
+        const hasta = Math.min(1, Math.max(...fracciones) + margen);
+        if (hasta > desde) resultado.push({ desde, hasta });
+      }
+    }
+  }
+  return resultado;
+}
+
+function huecosCarril(ocupados: Intervalo[], min: number,
+    limite: Intervalo = { desde: 0, hasta: 1 }): Intervalo[] {
+  const huecos: Intervalo[] = [];
+  let cursor = limite.desde;
+  for (const p of [...ocupados].sort((a, b) => a.desde - b.desde)) {
+    const desde = Math.max(limite.desde, p.desde);
+    const hasta = Math.min(limite.hasta, p.hasta);
+    if (hasta <= desde) continue;
+    if (desde - cursor >= min) huecos.push({ desde: cursor, hasta: desde });
+    cursor = Math.max(cursor, hasta);
+  }
+  if (limite.hasta - cursor >= min) huecos.push({ desde: cursor, hasta: limite.hasta });
+  return huecos;
+}
+
+// Un irregular interrumpe el espacio utilizable, no la identidad del carril.
+// Los tramos se calculan sin considerar los puestos regulares, de modo que el
+// botón de cada tramo permanece también cuando ya está lleno (para subdividir).
+function opcionesCarril(proyecto: Proyecto, c: Cuadra, g: Guias,
+    carril: CarrilBase, punto?: number) {
+  const min = minimo(c, g, carril);
+  const bloqueos = intervalosIrregulares(proyecto, c, g, carril);
+  const tramos = huecosCarril(bloqueos, min);
+  const elegidos = punto === undefined ? tramos : tramos.filter(t =>
+      punto >= t.desde - TOL && punto <= t.hasta + TOL);
+  const ocupados = c.puestos.flatMap(p => piezasOcupando(p, carril));
+  const largo = (p: Intervalo) => p.hasta - p.desde;
+  const huecos = elegidos.flatMap(t => huecosCarril(ocupados, min, t))
+      .sort((a, b) => largo(b) - largo(a) || a.desde - b.desde);
+  const divisibles = c.puestos.filter(p => p.carril === carril && !p.partes &&
+      largo(p) >= 2 * min && elegidos.some(t =>
+          p.desde >= t.desde - TOL && p.hasta <= t.hasta + TOL))
+      .sort((a, b) => largo(b) - largo(a) || a.desde - b.desde);
+  return { min, bloqueos, tramos, huecos, divisibles };
+}
+
+// Cuando se prolonga una guía por encima de un obstáculo, sus puestos
+// existentes conservan su posición longitudinal en vez de estirarse a
+// través del irregular. Las fracciones se recalculan respecto a la guía nueva.
+// El espacio recién descubierto queda libre para el botón +.
+function conservarPuestosAlProlongar(
+    proyecto: Proyecto, c: Cuadra, antes: Guias, despues: Guias,
+    carril: CarrilBase
+): Puesto[] {
+  const vieja = proyeccionCarril(c, antes, carril);
+  const nueva = proyeccionCarril(c, despues, carril);
+  if (nueva.largo <= vieja.largo + 1e-5 ||
+      !c.puestos.some(p => piezasOcupando(p, carril).length)) return c.puestos;
+  if (!intervalosIrregulares(proyecto, c, despues, carril).length) return c.puestos;
+
+  const e = geometriaCarriles(c, antes)[carril];
+  const inicio = nueva.fraccion(puntoMedio(e.inicio));
+  const fin = nueva.fraccion(puntoMedio(e.fin));
+  if (fin <= inicio) return c.puestos;
+  const proyectar = (f: number) => inicio + f * (fin - inicio);
+  const afectadas = c.puestos.flatMap(p => piezasOcupando(p, carril));
+  // Si también se recortó el espacio ya ocupado, mantener el comportamiento
+  // normal de redimensionado, sujeto a la validación global de solapes.
+  const margen = 1e-6 / Math.max(nueva.largo, 0.001);
+  if (afectadas.some(p => proyectar(p.desde) < -margen ||
+      proyectar(p.hasta) > 1 + margen)) return c.puestos;
+  const limitar = (f: number) => Math.max(0, Math.min(1, proyectar(f)));
+  const trasladar = (p: Parte): Parte => p.carril !== carril ? p : {
+    ...p, desde: limitar(p.desde), hasta: limitar(p.hasta)
+  };
+  return c.puestos.map(p => {
+    if (!piezasOcupando(p, carril).length) return p;
+    if (p.partes?.length) {
+      const partes = p.partes.map(trasladar);
+      return { ...p, partes, desde: Math.min(...partes.map(x => x.desde)),
+        hasta: Math.max(...partes.map(x => x.hasta)) };
+    }
+    return { ...p, desde: limitar(p.desde), hasta: limitar(p.hasta) };
+  });
 }
 
 // --------------------------------------------------
@@ -1193,48 +1326,9 @@ function App() {
         anchoRef.current
     );
 
-    const eje: Linea = [
-      puntoMedio(
-          seccion(
-              g,
-              0,
-              c.anchoPerimetral,
-              c.anchoCentral
-          )[div.carril]
-      ),
-
-      puntoMedio(
-          seccion(
-              g,
-              1,
-              c.anchoPerimetral,
-              c.anchoCentral
-          )[div.carril]
-      )
-    ];
-
-    const linea = turf.lineString(eje);
-
-    const largo = turf.length(
-        linea,
-        { units: 'meters' }
-    );
-
-    if (largo < 0.001) return;
-
-    const cercano = turf.nearestPointOnLine(
-        linea,
-        turf.point(lngLat),
-        { units: 'meters' }
-    );
-
-    const f = Math.max(
-        0,
-        Math.min(
-            1,
-            (cercano.properties.location ?? 0) / largo
-        )
-    );
+    const proyeccion = proyeccionCarril(c, g, div.carril);
+    if (proyeccion.largo < 0.001) return;
+    const f = Math.max(0, Math.min(1, proyeccion.fraccion(lngLat)));
 
     actualizarCuadra(
         div.cuadraId,
@@ -1260,7 +1354,7 @@ function App() {
             return actual;
           }
 
-          const min = minimo(actual);
+          const min = minimo(actual, obtenerGuias(actual, anchoRef.current), div.carril);
 
           if (
               a.desde + min >
@@ -2396,17 +2490,7 @@ function App() {
             ),
 
             turf.lineString(
-                [
-                  puntoMedio([
-                    g.a[0],
-                    g.b[0]
-                  ]),
-
-                  puntoMedio([
-                    g.a[1],
-                    g.b[1]
-                  ])
-                ],
+                [seccion(c, g, 0)['Central A'][1], seccion(c, g, 1)['Central A'][1]],
 
                 {
                   ...props,
@@ -2425,12 +2509,14 @@ function App() {
     // TODOS LOS PUESTOS
     // ---------------------------------------
 
-    const areasCuadras = proyecto.cuadras.map(c => {
+    const areasCuadras = proyecto.cuadras.flatMap(c => {
       const g = obtenerGuias(c, anchoCalle);
-      const a = seccion(g, 0, c.anchoPerimetral, c.anchoCentral);
-      const b = seccion(g, 1, c.anchoPerimetral, c.anchoCentral);
-      return turf.polygon([[a['Perimetral A'][0], b['Perimetral A'][0],
-        b['Perimetral B'][1], a['Perimetral B'][1], a['Perimetral A'][0]]], { cuadraId: c.id });
+      const extremos = Object.values(geometriaCarriles(c, g));
+      const vertices = extremos.flatMap(e => [...e.inicio, ...e.fin]);
+      const envolvente = turf.convex(turf.featureCollection(vertices.map(v => turf.point(v))));
+      if (!envolvente) return [];
+      envolvente.properties = { cuadraId: c.id };
+      return [envolvente];
     });
     poner('cuadras-hitbox', turf.featureCollection(areasCuadras));
 
@@ -2528,12 +2614,7 @@ function App() {
                     continue;
                   }
 
-                  const extremos = seccion(
-                      g,
-                      a.hasta,
-                      c.anchoPerimetral,
-                      c.anchoCentral
-                  )[carril];
+                  const extremos = seccion(c, g, a.hasta)[carril];
 
                   resultado.push(
                       turf.lineString(
@@ -2684,149 +2765,53 @@ function App() {
   // AGREGAR PUESTO
   // ------------------------------------------------
 
-  function agregarPuesto(
-      id: string,
-      carril: CarrilBase
-  ) {
-    actualizarCuadra(
-        id,
-        c => {
-          if (!carrilesDe(c).includes(carril)) return c;
-          const ocupados = c.puestos
-              .flatMap(
-                  p => piezasOcupando(p, carril)
-              )
-              .sort(
-                  (a, b) => a.desde - b.desde
-              );
-
-          const propios = c.puestos.filter(
-              p =>
-                  p.carril === carril &&
-                  !p.partes
-          );
-
-          const min = minimo(c);
-
-          const crear = (
-              desde: number,
-              hasta: number
-          ): Puesto => ({
-            id: `P${++numeroPuestoRef.current}`,
-            carril,
-            desde,
-            hasta
-          });
-
-          if (!ocupados.length) {
-            return {
-              ...c,
-              puestos: [
-                ...c.puestos,
-                crear(0, 1)
-              ]
-            };
-          }
-
-          // Buscar huecos.
-          const huecos: {
-            desde: number;
-            hasta: number;
-          }[] = [];
-
-          let cursor = 0;
-
-          for (const p of ocupados) {
-            if (
-                p.desde - cursor >= min
-            ) {
-              huecos.push({
-                desde: cursor,
-                hasta: p.desde
-              });
-            }
-
-            cursor = Math.max(
-                cursor,
-                p.hasta
-            );
-          }
-
-          if (1 - cursor >= min) {
-            huecos.push({
-              desde: cursor,
-              hasta: 1
-            });
-          }
-
-          // Usar espacio libre sin mover otros.
-          if (huecos.length) {
-            const h = huecos.reduce(
-                (a, b) =>
-                    b.hasta - b.desde >
-                    a.hasta - a.desde
-                        ? b
-                        : a
-            );
-
-            return {
-              ...c,
-              puestos: [
-                ...c.puestos,
-                crear(
-                    h.desde,
-                    h.hasta
-                )
-              ]
-            };
-          }
-
-          // Si solo existen fusionados,
-          // no dividirlos automáticamente.
-          if (!propios.length) {
-            return c;
-          }
-
-          const mayor = propios.reduce(
-              (a, b) =>
-                  b.hasta - b.desde >
-                  a.hasta - a.desde
-                      ? b
-                      : a
-          );
-
-          if (
-              mayor.hasta - mayor.desde <
-              min * 2
-          ) {
-            return c;
-          }
-
-          const mitad =
-              (mayor.desde + mayor.hasta) / 2;
-
-          return {
-            ...c,
-
-            puestos: [
-              ...c.puestos.map(
-                  p =>
-                      p.id === mayor.id
-                          ? {
-                            ...p,
-                            hasta: mitad
-                          }
-                          : p
-              ),
-
-              crear(
-                  mitad,
-                  mayor.hasta
-              )
-            ]
-          };
-        }
-    );
+  function agregarPuesto(id: string, carril: CarrilBase, punto?: number) {
+    const base = proyectoRef.current;
+    const c = base.cuadras.find(x => x.id === id);
+    if (!c || !carrilesDe(c).includes(carril)) return;
+    const ancho = anchoRef.current;
+    const g = obtenerGuias(c, ancho);
+    let opciones: ReturnType<typeof opcionesCarril>;
+    try {
+      opciones = opcionesCarril(base, c, g, carril, punto);
+    } catch {
+      setMensaje('No se pudo comprobar el espacio libre del carril. No se creó el puesto.');
+      return;
+    }
+    const nuevoId = `P${numeroPuestoRef.current + 1}`;
+    const crear = (desde: number, hasta: number): Puesto => ({
+      id: nuevoId, carril, desde, hasta
+    });
+    const probar = (puestos: Puesto[]) => {
+      if (comprobarSolapes(puestos)) return false;
+      const aplicado = actualizarCuadra(id, actual => ({ ...actual, puestos }));
+      if (aplicado) {
+        ++numeroPuestoRef.current;
+        setMensaje(`Puesto agregado en ${carril}.`);
+      }
+      return aplicado;
+    };
+    // Primero ocupar huecos de todos los tramos (o solo el tramo elegido).
+    // Un candidato rechazado por la validación global no bloquea los demás.
+    for (const h of opciones.huecos) {
+      if (probar([...c.puestos, crear(h.desde, h.hasta)])) return;
+    }
+    // Si había espacio aparente pero la geometría lo rechazó, no subdividir
+    // silenciosamente en otro lugar. Se conserva el aviso de la validación.
+    if (opciones.huecos.length) return;
+    // Solo subdividir cuando el tramo solicitado ya no tiene huecos suficientes.
+    for (const p of opciones.divisibles) {
+      const mitad = (p.desde + p.hasta) / 2;
+      if (probar([
+        ...c.puestos.map(x => x.id === p.id ? { ...x, hasta: mitad } : x),
+        crear(mitad, p.hasta)
+      ])) return;
+    }
+    if (!opciones.divisibles.length) {
+      setMensaje(punto === undefined
+          ? 'No hay espacio libre suficiente (mínimo 1.5 m) ni puestos simples que se puedan dividir.'
+          : 'Este tramo no tiene espacio libre suficiente (mínimo 1.5 m) ni puestos simples que se puedan dividir.');
+    }
   }
 
   // ------------------------------------------------
@@ -3214,10 +3199,22 @@ function App() {
                   p.lat
                 ];
 
-                return {
-                  ...actual,
-                  guiasManuales: copia
-                };
+                if (!guiasValidas(actual, copia)) {
+                  setMensaje('La guía no puede invertirse, cruzar la calle ni quedar por debajo de 0.5 m de longitud proyectada.');
+                  return actual;
+                }
+                const carril = lado === 'a' ? 'Perimetral A' : 'Perimetral B';
+                try {
+                  return {
+                    ...actual,
+                    guiasManuales: copia,
+                    puestos: conservarPuestosAlProlongar(
+                        proyectoRef.current, actual, prev, copia, carril)
+                  };
+                } catch {
+                  setMensaje('No se pudo comprobar el espacio libre al prolongar el carril.');
+                  return actual;
+                }
               }
           );
           if (!aplicado) marker.setLngLat(g[lado][extremo]);
@@ -3278,7 +3275,7 @@ function App() {
 
     carriles.forEach(
         (carril, indice) => {
-          const f =
+          const fHabitual =
               0.14 +
               indice *
               (
@@ -3289,13 +3286,22 @@ function App() {
                   )
               );
 
+          let lugares: { f: number; tramo?: number }[] = [{ f: fHabitual }];
+          try {
+            const { bloqueos, tramos } = opcionesCarril(proyecto, c, g, carril);
+            if (bloqueos.length) {
+              // Un botón por tramo utilizable: nunca sobre el irregular.
+              lugares = tramos.map((t, i) => ({
+                f: (t.desde + t.hasta) / 2, tramo: i + 1
+              }));
+            }
+          } catch {
+            // Conservar el botón general si no se pudo calcular la vista previa;
+            // la creación seguirá pasando por la validación geométrica.
+          }
+          lugares.forEach(({ f, tramo }) => {
           const p = puntoMedio(
-              seccion(
-                  g,
-                  f,
-                  c.anchoPerimetral,
-                  c.anchoCentral
-              )[carril]
+              seccion(c, g, f)[carril]
           );
 
           const el =
@@ -3305,7 +3311,8 @@ function App() {
           el.textContent = '+';
 
           el.title =
-              `Agregar en ${carril}`;
+              `Agregar en ${carril}${tramo === undefined ? '' : ` · tramo ${tramo}`}`;
+          el.setAttribute('aria-label', el.title);
 
           Object.assign(
               el.style,
@@ -3339,7 +3346,8 @@ function App() {
 
                 agregarPuesto(
                     c.id,
-                    carril
+                    carril,
+                    tramo === undefined ? undefined : f
                 );
               }
           );
@@ -3352,6 +3360,7 @@ function App() {
                   .setLngLat(p)
                   .addTo(m)
           );
+          });
         }
     );
 
@@ -3372,6 +3381,7 @@ function App() {
   }, [
     listo,
     cuadraActual,
+    proyecto,
     anchoCalle,
     modo,
     seleccionados
