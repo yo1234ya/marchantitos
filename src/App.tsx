@@ -84,18 +84,34 @@ type Arrastre = {
   carril: CarrilBase;
 };
 
+type ArrastreIrregular = {
+  cuadraId: string;
+  puestoId: string;
+  origen: Coordenada;
+  pantalla: { x: number; y: number };
+  originales: Coordenada[];
+  destino: Coordenada[] | null;
+  entrada: 'mouse' | 'touch';
+  panActivo: boolean;
+};
+
 type MenuContextual = {
   x: number;
   y: number;
   cuadraId: string;
   puestoId: string | null;
   carriles: CarrilBase[];
+  vertice?: number;
+  insercion?: { lado: number; punto: Coordenada };
 };
 
 const ALMACEN = 'marchantitos-editor-v2';
 const MAX_HISTORIAL = 50;
 const TIEMPO_PULSACION = 600;
 const TOL_PULSACION = 10;
+const UMBRAL_ARRASTRE_IRREGULAR = 6;
+const TOL_BORDE_PX = 9;
+const MIN_DISTANCIA_VERTICE_PX = 5;
 const TOL = 0.00001;
 
 const DIAS = [
@@ -748,6 +764,9 @@ function comprobarSolapes(
 
 function validarVerticesIrregulares(vertices: Coordenada[]): string | null {
   if (vertices.length < 3) return 'Marca al menos tres vértices.';
+  if (vertices.some(v => !Number.isFinite(v[0]) || !Number.isFinite(v[1]) || Math.abs(v[1]) >= 90)) {
+    return 'Los vértices deben tener coordenadas válidas.';
+  }
   if (new Set(vertices.map(v => v.join(','))).size !== vertices.length) {
     return 'No repitas vértices. Usa «Cerrar puesto» para cerrar el polígono.';
   }
@@ -759,6 +778,52 @@ function validarVerticesIrregulares(vertices: Coordenada[]): string | null {
   } catch {
     return 'No se pudo construir el polígono. Revisa sus vértices.';
   }
+}
+
+// Traslación rígida en el plano Web Mercator del mapa, sin rotar ni
+// redimensionar. La diferencia métrica por latitud es despreciable a escala de cuadra.
+function trasladarVerticesIrregulares(vertices: Coordenada[], origen: Coordenada,
+    destino: Coordenada): Coordenada[] {
+  const mercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+  const latitud = (y: number) => (2 * Math.atan(Math.exp(y)) - Math.PI / 2) * 180 / Math.PI;
+  const dx = destino[0] - origen[0];
+  const dy = mercY(destino[1]) - mercY(origen[1]);
+  if (dx === 0 && dy === 0) return vertices.map((v): Coordenada => [v[0], v[1]]);
+  return vertices.map((v): Coordenada => [v[0] + dx, latitud(mercY(v[1]) + dy)]);
+}
+
+// Punto más próximo sobre un segmento en píxeles de pantalla.
+function proyectarSobreSegmento(p: {x: number; y: number}, a: {x: number; y: number},
+    b: {x: number; y: number}) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const largo2 = dx * dx + dy * dy;
+  if (largo2 < 1e-9) return null;
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / largo2));
+  const x = a.x + t * dx, y = a.y + t * dy;
+  return { x, y, t, distancia: Math.hypot(p.x - x, p.y - y),
+    distanciaExtremos: Math.min(t, 1 - t) * Math.sqrt(largo2) };
+}
+
+function buscarBordeIrregular(vertices: Coordenada[], punto: {x: number; y: number},
+    proyectar: (v: Coordenada) => {x: number; y: number}) {
+  const pantalla = vertices.map(proyectar);
+  let mejor: (NonNullable<ReturnType<typeof proyectarSobreSegmento>> & {lado: number}) | null = null;
+  for (let lado = 0; lado < pantalla.length; lado++) {
+    const q = proyectarSobreSegmento(punto, pantalla[lado], pantalla[(lado + 1) % pantalla.length]);
+    if (q && (!mejor || q.distancia < mejor.distancia)) mejor = { ...q, lado };
+  }
+  return mejor && mejor.distancia <= TOL_BORDE_PX &&
+      mejor.distanciaExtremos >= MIN_DISTANCIA_VERTICE_PX ? mejor : null;
+}
+
+function insertarVerticeIrregular(vertices: Coordenada[], lado: number, punto: Coordenada): Coordenada[] | null {
+  if (!Number.isInteger(lado) || lado < 0 || lado >= vertices.length) return null;
+  return [...vertices.slice(0, lado + 1), punto, ...vertices.slice(lado + 1)];
+}
+
+function quitarVerticeIrregular(vertices: Coordenada[], indice: number): Coordenada[] | null {
+  if (vertices.length <= 3 || !Number.isInteger(indice) || indice < 0 || indice >= vertices.length) return null;
+  return vertices.filter((_, i) => i !== indice);
 }
 
 // Comprueba también los puestos de otras cuadras. Compartir un borde sí se permite.
@@ -1012,6 +1077,7 @@ function App() {
 
   const arrastreRef =
       useRef<Arrastre | null>(null);
+  const arrastreIrregularRef = useRef<ArrastreIrregular | null>(null);
 
   const ignorarClickRef =
       useRef(false);
@@ -1167,7 +1233,7 @@ function App() {
   }, [modo, formularioAbierto]);
 
   function abrirMenuContextual(menu: MenuContextual) {
-    if (modoRef.current !== 'ninguno' || arrastreRef.current) return;
+    if (modoRef.current !== 'ninguno' || arrastreRef.current || arrastreIrregularRef.current?.destino) return;
     const c = proyectoRef.current.cuadras.find(x => x.id === menu.cuadraId);
     if (!c) return;
     const actuales = seleccionActualRef.current;
@@ -1244,8 +1310,40 @@ function App() {
     }));
   }
 
+  function editarVerticesIrregular(cid: string, pid: string, verticesNuevos: Coordenada[], mensajeExito: string) {
+    const actual = proyectoRef.current.cuadras.find(c => c.id === cid)?.puestos.find(p => p.id === pid);
+    if (actual?.carril !== 'Irregular' || !actual.vertices) return false;
+    const error = validarVerticesIrregulares(verticesNuevos);
+    if (error) { setMensaje(error); return false; }
+    const aplicado = actualizarCuadra(cid, c => ({ ...c,
+      puestos: c.puestos.map(p => p.id === pid ? { ...p, vertices: verticesNuevos } : p)
+    }));
+    if (aplicado) setMensaje(mensajeExito);
+    return aplicado;
+  }
+
+  function aplicarEdicionVertice(menu: MenuContextual, accion: 'insertar' | 'quitar') {
+    setMenuContextual(null);
+    if (!menu.puestoId) return;
+    const puesto = proyectoRef.current.cuadras.find(c => c.id === menu.cuadraId)
+        ?.puestos.find(p => p.id === menu.puestoId && p.carril === 'Irregular');
+    if (!puesto?.vertices) return;
+    const nuevos = accion === 'quitar' && menu.vertice !== undefined
+        ? quitarVerticeIrregular(puesto.vertices, menu.vertice)
+        : accion === 'insertar' && menu.insercion
+            ? insertarVerticeIrregular(puesto.vertices, menu.insercion.lado, menu.insercion.punto)
+            : null;
+    if (!nuevos) {
+      setMensaje('El puesto debe conservar al menos tres vértices válidos.');
+      return;
+    }
+    editarVerticesIrregular(menu.cuadraId, puesto.id, nuevos,
+        accion === 'quitar' ? 'Vértice eliminado. Puedes deshacer el cambio.'
+            : 'Vértice agregado. Arrástralo para modificar la forma.');
+  }
+
   function navegarHistorial(direccion: 'deshacer' | 'rehacer') {
-    if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || grupoRef.current) return;
+    if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || arrastreIrregularRef.current || grupoRef.current) return;
     const h = historialRef.current;
     const origen = direccion === 'deshacer' ? h.anteriores : h.siguientes;
     const destino = direccion === 'deshacer' ? h.siguientes : h.anteriores;
@@ -1268,7 +1366,7 @@ function App() {
           objetivo.isContentEditable || objetivo.closest('[contenteditable="true"], textarea, select') ||
           (objetivo instanceof HTMLInputElement && !['range', 'checkbox', 'radio', 'button'].includes(objetivo.type))
       )) return;
-      if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || grupoRef.current) return;
+      if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || arrastreIrregularRef.current || grupoRef.current) return;
       const tecla = e.key.toLowerCase();
       if (tecla !== 'z' && tecla !== 'y') return;
       e.preventDefault();
@@ -1456,7 +1554,7 @@ function App() {
 
     // El punto de MapLibre usa coordenadas relativas al contenedor del mapa.
     function menuEnPunto(x: number, y: number, clientX: number, clientY: number) {
-      if (modoRef.current !== 'ninguno' || arrastreRef.current ||
+      if (modoRef.current !== 'ninguno' || arrastreRef.current || arrastreIrregularRef.current?.destino ||
           !mapa.getLayer('puestos-relleno') || !mapa.getLayer('carriles-hitbox') ||
           !mapa.getLayer('cuadras-hitbox')) {
         return false;
@@ -1464,14 +1562,28 @@ function App() {
       const encontrados = mapa.queryRenderedFeatures([x, y], {
         layers: ['puestos-relleno', 'carriles-hitbox', 'cuadras-hitbox']
       });
-      const puesto = encontrados.find(f => f.layer.id === 'puestos-relleno');
+      let puesto = encontrados.find(f => f.layer.id === 'puestos-relleno');
+      // Facilita acertar al borde desde fuera del polígono seleccionado.
+      if (!puesto && mapa.getLayer('puestos-borde')) {
+        const sel = seleccionActualRef.current;
+        if (sel.seleccionados.length === 1) {
+          puesto = mapa.queryRenderedFeatures([[x - TOL_BORDE_PX, y - TOL_BORDE_PX],
+            [x + TOL_BORDE_PX, y + TOL_BORDE_PX]], { layers: ['puestos-borde'] })
+              .find(f => f.properties?.id === sel.seleccionados[0] &&
+                  f.properties?.cuadraId === sel.cuadraId && f.properties?.carril === 'Irregular');
+        }
+      }
       if (puesto) {
         const props = puesto.properties;
         const c = proyectoRef.current.cuadras.find(a => a.id === props?.cuadraId);
         const p = c?.puestos.find(a => a.id === props?.id);
         if (c && p) {
+          const borde = p.carril === 'Irregular' && p.vertices
+              ? buscarBordeIrregular(p.vertices, { x, y }, v => mapa.project(v)) : null;
+          const punto = borde ? mapa.unproject([borde.x, borde.y]) : null;
           abrirMenuContextual({
             x: clientX, y: clientY, cuadraId: c.id, puestoId: p.id,
+            insercion: borde && punto ? { lado: borde.lado, punto: [punto.lng, punto.lat] } : undefined,
             carriles: [...new Set(piezas(p).map(a => a.carril))]
                 .filter(a => carrilesDe(c).includes(a))
           });
@@ -1604,6 +1716,7 @@ function App() {
         'cuadras-hitbox',
         'carriles-hitbox',
         'puestos',
+        'irregular-arrastre',
         'divisiones'
       ]
           ) {
@@ -1828,6 +1941,132 @@ function App() {
         }
       });
 
+      // Vista previa separada del proyecto: solo se guarda al soltar.
+      mapa.addLayer({ id: 'irregular-arrastre-relleno', type: 'fill', source: 'irregular-arrastre',
+        paint: { 'fill-color': '#CF7298', 'fill-opacity': 0.55 } });
+      mapa.addLayer({ id: 'irregular-arrastre-borde', type: 'line', source: 'irregular-arrastre',
+        paint: { 'line-color': '#102C48', 'line-width': 3, 'line-dasharray': [2, 1] } });
+
+      function mostrarArrastreIrregular(vertices?: Coordenada[]) {
+        const fuente = mapa.getSource('irregular-arrastre') as GeoJSONSource | undefined;
+        if (fuente) void fuente.setData(turf.featureCollection(vertices ? [poligono(vertices)] : []));
+      }
+
+      function iniciarArrastreIrregular(props: Record<string, unknown> | undefined,
+          punto: {x: number; y: number}, origen: Coordenada, entrada: 'mouse' | 'touch') {
+        if (modoRef.current !== 'ninguno' || arrastreRef.current || arrastreIrregularRef.current ||
+            grupoRef.current || seleccionMultipleRef.current || Date.now() < ignorarClickContextualRef.current) return false;
+        const sel = seleccionActualRef.current;
+        if (props?.carril !== 'Irregular' || sel.seleccionados.length !== 1 ||
+            props.id !== sel.seleccionados[0] || props.cuadraId !== sel.cuadraId) return false;
+        const c = proyectoRef.current.cuadras.find(x => x.id === props.cuadraId);
+        const p = c?.puestos.find(x => x.id === props.id);
+        if (!c || !p?.vertices || p.vertices.length < 3) return false;
+        arrastreIrregularRef.current = {
+          cuadraId: c.id, puestoId: p.id, origen, pantalla: {x: punto.x, y: punto.y},
+          originales: p.vertices, destino: null, entrada, panActivo: mapa.dragPan.isEnabled()
+        };
+        mapa.dragPan.disable();
+        mapa.getCanvas().style.cursor = 'grab';
+        setMenuContextual(null);
+        return true;
+      }
+
+      function desplazarIrregular(punto: {x: number; y: number}, destino: Coordenada, entrada: 'mouse' | 'touch') {
+        const a = arrastreIrregularRef.current;
+        if (!a || a.entrada !== entrada) return;
+        if (!a.destino && Math.hypot(punto.x - a.pantalla.x, punto.y - a.pantalla.y) < UMBRAL_ARRASTRE_IRREGULAR) return;
+        if (!a.destino && Date.now() < ignorarClickContextualRef.current) {
+          terminarArrastreIrregular(false);
+          return;
+        }
+        if (!a.destino) {
+          cancelarPulsacion();
+          setMenuContextual(null);
+          setMensaje('Desplaza el puesto irregular y suelta para confirmar. Esc para cancelar.');
+        }
+        ignorarClickRef.current = true;
+        const nuevos = trasladarVerticesIrregulares(a.originales, a.origen, destino);
+        if (nuevos.some(v => !Number.isFinite(v[0]) || !Number.isFinite(v[1]) || Math.abs(v[1]) >= 90)) {
+          terminarArrastreIrregular(false); return;
+        }
+        a.destino = nuevos;
+        mapa.getCanvas().style.cursor = 'grabbing';
+        mostrarArrastreIrregular(a.destino);
+      }
+
+      function terminarArrastreIrregular(aplicar: boolean) {
+        const a = arrastreIrregularRef.current;
+        if (!a) return;
+        arrastreIrregularRef.current = null;
+        mostrarArrastreIrregular();
+        if (a.panActivo) mapa.dragPan.enable();
+        mapa.getCanvas().style.cursor = '';
+        if (!a.destino) return; // un clic normal no modifica ni registra nada
+        ignorarClickRef.current = true;
+        // También bloquea el clic sintético de un arrastre táctil.
+        ignorarClickContextualRef.current = Date.now() + 200;
+        window.setTimeout(() => { ignorarClickRef.current = false; }, 150);
+        if (!aplicar) { setMensaje('Desplazamiento cancelado. El puesto conserva su posición.'); return; }
+        const actual = proyectoRef.current.cuadras.find(c => c.id === a.cuadraId)
+            ?.puestos.find(p => p.id === a.puestoId);
+        if (!actual?.vertices || actual.vertices !== a.originales) {
+          setMensaje('El puesto cambió durante el desplazamiento. Inténtalo de nuevo.'); return;
+        }
+        const nuevo = a.destino;
+        if (nuevo.every((v, i) => Math.abs(v[0] - a.originales[i][0]) < 1e-12 &&
+            Math.abs(v[1] - a.originales[i][1]) < 1e-12)) {
+          setMensaje('El puesto conserva su posición original.'); return;
+        }
+        editarVerticesIrregular(a.cuadraId, a.puestoId, nuevo,
+            'Puesto irregular desplazado. Puedes deshacer el cambio.');
+      }
+
+      mapa.on('mousedown', 'puestos-relleno', e => {
+        if (e.originalEvent.target !== mapa.getCanvas() || e.originalEvent.button !== 0 ||
+            e.originalEvent.ctrlKey || e.originalEvent.metaKey || e.originalEvent.shiftKey || e.originalEvent.altKey) return;
+        if (iniciarArrastreIrregular(e.features?.[0]?.properties ?? undefined, e.point,
+            [e.lngLat.lng, e.lngLat.lat], 'mouse')) e.preventDefault();
+      });
+      mapa.on('touchstart', 'puestos-relleno', e => {
+        if (e.originalEvent.target === mapa.getCanvas() && e.points.length === 1 &&
+            iniciarArrastreIrregular(e.features?.[0]?.properties ?? undefined, e.points[0],
+            [e.lngLat.lng, e.lngLat.lat], 'touch')) e.preventDefault();
+      });
+      mapa.on('mousemove', e => desplazarIrregular(e.point, [e.lngLat.lng, e.lngLat.lat], 'mouse'));
+      mapa.on('touchstart', e => {
+        if (e.points.length > 1) terminarArrastreIrregular(false);
+      });
+      mapa.on('touchmove', e => {
+        if (e.points.length !== 1) { terminarArrastreIrregular(false); return; }
+        desplazarIrregular(e.points[0], [e.lngLat.lng, e.lngLat.lat], 'touch');
+      });
+      mapa.on('mouseup', e => {
+        if (e.originalEvent.button !== 0 || arrastreIrregularRef.current?.entrada !== 'mouse') return;
+        if (arrastreIrregularRef.current.destino) desplazarIrregular(e.point, [e.lngLat.lng, e.lngLat.lat], 'mouse');
+        terminarArrastreIrregular(true);
+      });
+      mapa.on('touchend', () => {
+        if (arrastreIrregularRef.current?.entrada === 'touch') terminarArrastreIrregular(true);
+      });
+      mapa.on('touchcancel', () => terminarArrastreIrregular(false));
+      mapa.on('mouseout', () => terminarArrastreIrregular(false));
+      mapa.on('movestart', () => terminarArrastreIrregular(false));
+      // Si se suelta fuera del lienzo, se cancela sin dejar el mapa bloqueado.
+      const soltarFuera = () => terminarArrastreIrregular(false);
+      const cancelarConEscape = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') terminarArrastreIrregular(false);
+      };
+      window.addEventListener('mouseup', soltarFuera);
+      window.addEventListener('blur', soltarFuera);
+      window.addEventListener('keydown', cancelarConEscape);
+      mapa.once('remove', () => {
+        window.removeEventListener('mouseup', soltarFuera);
+        window.removeEventListener('blur', soltarFuera);
+        window.removeEventListener('keydown', cancelarConEscape);
+        arrastreIrregularRef.current = null;
+      });
+
       // ---------------------------------------
       // CLIC SOBRE UN PUESTO
       // ---------------------------------------
@@ -1944,7 +2183,7 @@ function App() {
           () => {
             if (
                 modoRef.current === 'ninguno' &&
-                !arrastreRef.current
+                !arrastreRef.current && !arrastreIrregularRef.current
             ) {
               mapa.getCanvas().style.cursor =
                   'pointer';
@@ -1956,7 +2195,7 @@ function App() {
           'mouseleave',
           'puestos-relleno',
           () => {
-            if (!arrastreRef.current) {
+            if (!arrastreRef.current && !arrastreIrregularRef.current) {
               mapa.getCanvas().style.cursor =
                   modoRef.current === 'ninguno'
                       ? ''
@@ -1975,7 +2214,7 @@ function App() {
           e => {
             if (
                 modoRef.current !== 'ninguno' ||
-                arrastreRef.current
+                arrastreRef.current || arrastreIrregularRef.current
             ) {
               return;
             }
@@ -2003,7 +2242,7 @@ function App() {
           'mouseleave',
           'divisiones-hitbox',
           () => {
-            if (arrastreRef.current) return;
+            if (arrastreRef.current || arrastreIrregularRef.current) return;
 
             mapa.setFilter(
                 'division-resaltada',
@@ -2045,7 +2284,7 @@ function App() {
           return false;
         }
 
-        if (arrastreRef.current) return false;
+        if (arrastreRef.current || arrastreIrregularRef.current) return false;
         comenzarGrupo('division');
         arrastreRef.current = {
           cuadraId: props.cuadraId,
@@ -3123,6 +3362,7 @@ function App() {
     );
 
     const nuevos: Marker[] = [];
+    const limpiarGestos: (() => void)[] = [];
 
     // ---------------------------------------
     // GUÍAS ARRASTRABLES
@@ -3234,7 +3474,7 @@ function App() {
       const idPuesto = irregular.id;
       irregular.vertices.forEach((vertice, indice) => {
         const el = document.createElement('div');
-        el.title = `Mover vértice ${indice + 1} del puesto ${idPuesto}`;
+        el.title = `Vértice ${indice + 1} de ${idPuesto}: arrastra para mover, clic derecho para eliminar`;
         Object.assign(el.style, {
           width: '14px', height: '14px', borderRadius: '50%',
           background: '#fff', border: '3px solid #B94B7D',
@@ -3242,26 +3482,53 @@ function App() {
         });
         const marker = new Marker({ element: el, draggable: true, anchor: 'center' })
             .setLngLat(vertice).addTo(m);
+        const abrirVertice = (x: number, y: number) => abrirMenuContextual({
+          x, y, cuadraId: c.id, puestoId: idPuesto, carriles: [], vertice: indice
+        });
+        let temporizador: number | undefined;
+        let toque: {x: number; y: number} | null = null;
+        const cancelarToque = () => {
+          if (temporizador !== undefined) window.clearTimeout(temporizador);
+          temporizador = undefined;
+          toque = null;
+        };
+        const mantenerVertice = (e: TouchEvent) => {
+          cancelarToque();
+          if (e.touches.length !== 1) return;
+          const {clientX: x, clientY: y} = e.touches[0];
+          toque = {x, y};
+          temporizador = window.setTimeout(() => {
+            if (!toque || arrastreRef.current || arrastreIrregularRef.current?.destino) return;
+            abrirVertice(toque.x, toque.y);
+            ignorarClickContextualRef.current = Date.now() + 1000;
+            cancelarToque();
+          }, TIEMPO_PULSACION);
+        };
+        const moverToque = (e: TouchEvent) => {
+          if (toque && (e.touches.length !== 1 || Math.hypot(e.touches[0].clientX - toque.x,
+              e.touches[0].clientY - toque.y) > TOL_PULSACION)) cancelarToque();
+        };
+        el.addEventListener('contextmenu', e => {
+          e.preventDefault(); e.stopPropagation(); cancelarToque();
+          abrirVertice(e.clientX, e.clientY);
+        });
+        el.addEventListener('touchstart', mantenerVertice, { passive: true });
+        el.addEventListener('touchmove', moverToque, { passive: true });
+        el.addEventListener('touchend', cancelarToque);
+        el.addEventListener('touchcancel', cancelarToque);
+        limpiarGestos.push(cancelarToque);
+        marker.on('dragstart', () => { cancelarToque(); setMenuContextual(null); });
         marker.on('dragend', () => {
+          cancelarToque();
           const actual = proyectoRef.current.cuadras.find(x => x.id === c.id)
               ?.puestos.find(p => p.id === idPuesto);
           if (!actual?.vertices) return;
           const punto = marker.getLngLat();
           const verticesNuevos: Coordenada[] = actual.vertices.map((v, i) =>
               i === indice ? [punto.lng, punto.lat] : v);
-          const error = validarVerticesIrregulares(verticesNuevos);
-          if (error) {
-            marker.setLngLat(actual.vertices[indice]);
-            setMensaje(error);
-            return;
-          }
-          const aplicado = actualizarCuadra(c.id, cuadra => ({
-            ...cuadra,
-            puestos: cuadra.puestos.map(p => p.id === idPuesto
-                ? { ...p, vertices: verticesNuevos } : p)
-          }));
+          const aplicado = editarVerticesIrregular(c.id, idPuesto, verticesNuevos,
+              'Vértice ajustado. Puedes deshacer el cambio.');
           if (!aplicado) marker.setLngLat(actual.vertices[indice]);
-          else setMensaje('Vértice ajustado. Puedes deshacer el cambio.');
         });
         nuevos.push(marker);
       });
@@ -3367,6 +3634,7 @@ function App() {
     marcadoresRef.current = nuevos;
 
     return () => {
+      limpiarGestos.forEach(fn => fn());
       nuevos.forEach(
           marker => marker.remove()
       );
@@ -4152,7 +4420,9 @@ function App() {
                 )}
 
                 {seleccionados.length === 1 && puestosElegidos[0]?.carril === 'Irregular' && (
-                    <p className="nota">Arrastra los vértices rosas para modificar la forma del puesto irregular.</p>
+                    <p className="nota">Arrastra el interior del puesto seleccionado para moverlo completo.
+                      Arrastra los vértices rosas para modificar su forma. Clic derecho sobre un vértice para eliminarlo
+                      o sobre un borde para insertar uno nuevo.</p>
                 )}
 
                 <p className="nota">
@@ -4273,13 +4543,34 @@ function App() {
                 }}
             >
               <div style={{ padding: '7px 9px', fontWeight: 600, color: '#475569' }}>
-                {menuContextual.puestoId
+                {menuContextual.vertice !== undefined
+                    ? `Vértice ${menuContextual.vertice + 1} · ${menuContextual.puestoId}`
+                    : menuContextual.puestoId
                     ? (seleccionados.length > 1
                         ? `${seleccionados.length} puestos seleccionados`
                         : `Puesto ${menuContextual.puestoId}`)
                     : (menuContextual.carriles.join(' / ') || 'Cuadra')}
                 {' · '}{cuadraActual.id}
               </div>
+              {menuContextual.vertice !== undefined ? (
+                  <>
+                    <button style={{ ...estiloOpcionMenu, color: '#B42318',
+                      opacity: (puestosElegidos[0]?.vertices?.length ?? 0) > 3 ? 1 : 0.45 }}
+                        disabled={(puestosElegidos[0]?.vertices?.length ?? 0) <= 3}
+                        title={(puestosElegidos[0]?.vertices?.length ?? 0) <= 3 ? 'Mínimo tres vértices' : undefined}
+                        onClick={() => aplicarEdicionVertice(menuContextual, 'quitar')}>
+                      Eliminar vértice
+                    </button>
+                    {(puestosElegidos[0]?.vertices?.length ?? 0) <= 3 &&
+                        <div style={{ padding: '4px 9px', color: '#64748b', fontSize: 12 }}>Mínimo tres vértices.</div>}
+                  </>
+              ) : (<>
+              {menuContextual.insercion && seleccionados.length === 1 && puestosElegidos[0]?.carril === 'Irregular' && (
+                  <button style={estiloOpcionMenu}
+                      onClick={() => aplicarEdicionVertice(menuContextual, 'insertar')}>
+                    Insertar vértice en este borde
+                  </button>
+              )}
               {menuContextual.puestoId && seleccionados.length >= 2 && (
                   <button
                       disabled={!comprobacion.valido}
@@ -4326,6 +4617,7 @@ function App() {
                   onClick={() => eliminarCuadra(menuContextual.cuadraId)}>
                 Eliminar cuadra completa
               </button>
+              </>)}
               <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
               <button style={estiloOpcionMenu} onClick={() => setMenuContextual(null)}>
                 Cerrar menú
