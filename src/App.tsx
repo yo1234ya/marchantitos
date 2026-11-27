@@ -71,11 +71,51 @@ type Tianguis = {
   vertices: Coordenada[];
 };
 
-type Proyecto = {
+// Cada distribución pertenece exclusivamente a un tianguis. El editor
+// trabaja con una sola distribución activa; las demás son de referencia.
+type Distribucion = {
   tianguis: Tianguis | null;
   cuadras: Cuadra[];
   anchoVisual?: number;
 };
+type DistribucionTianguis = Distribucion & { tianguis: Tianguis };
+type Proyecto = Distribucion & { otrosTianguis?: DistribucionTianguis[] };
+type FiltroDia = 'todos' | 'Lunes' | 'Martes' | 'Miércoles' | 'Jueves' | 'Viernes' | 'Sábado' | 'Domingo';
+
+function distribuciones(p: Proyecto): DistribucionTianguis[] {
+  const activa = p.tianguis ? [{ tianguis: p.tianguis, cuadras: p.cuadras, anchoVisual: p.anchoVisual }] : [];
+  return [...activa, ...(p.otrosTianguis ?? [])];
+}
+
+function activarDistribucion(p: Proyecto, id: string | null): Proyecto {
+  const todas = distribuciones(p);
+  const activa = todas.find(d => d.tianguis.id === id);
+  return {
+    tianguis: activa?.tianguis ?? null,
+    cuadras: activa?.cuadras ?? [],
+    anchoVisual: activa?.anchoVisual ?? 1.75,
+    otrosTianguis: todas.filter(d => d.tianguis.id !== activa?.tianguis.id)
+  };
+}
+
+function coincideDia(t: Tianguis, dia: FiltroDia) {
+  return dia === 'todos' || t.dias.includes(dia);
+}
+
+function incorporarDistribucion(p: Proyecto, t: Tianguis): Proyecto {
+  return { tianguis: t, cuadras: p.tianguis ? [] : p.cuadras,
+    anchoVisual: p.tianguis || !p.cuadras.length ? 1.75 : p.anchoVisual,
+    otrosTianguis: distribuciones(p) };
+}
+
+function quitarDistribucion(p: Proyecto, dia: FiltroDia, id: string): Proyecto {
+  if (p.tianguis?.id !== id) {
+    return { ...p, otrosTianguis: (p.otrosTianguis ?? []).filter(d => d.tianguis.id !== id) };
+  }
+  const restantes = p.otrosTianguis ?? [];
+  return activarDistribucion({ tianguis: null, cuadras: [], otrosTianguis: restantes },
+      restantes.find(d => coincideDia(d.tianguis, dia))?.tianguis.id ?? null);
+}
 
 type Arrastre = {
   cuadraId: string;
@@ -103,9 +143,11 @@ type MenuContextual = {
   carriles: CarrilBase[];
   vertice?: number;
   insercion?: { lado: number; punto: Coordenada };
+  tianguisIds?: string[];
 };
 
-const ALMACEN = 'marchantitos-editor-v2';
+const ALMACEN_ANTERIOR = 'marchantitos-editor-v2';
+const ALMACEN = 'marchantitos-editor-v3';
 const MAX_HISTORIAL = 50;
 const TIEMPO_PULSACION = 600;
 const TOL_PULSACION = 10;
@@ -122,7 +164,7 @@ const DIAS = [
   'Viernes',
   'Sábado',
   'Domingo'
-];
+] as const;
 
 const COLORES: Record<Carril, string> = {
   'Perimetral A': '#55B894',
@@ -170,24 +212,9 @@ const ANCHOS_Z17: Record<string, number> = {
 // ALMACENAMIENTO LOCAL
 // --------------------------------------------------
 
-function cargarProyecto(): Proyecto {
-  try {
-    const raw = localStorage.getItem(ALMACEN);
-
-    if (!raw) {
-      return {
-        tianguis: null,
-        cuadras: []
-      };
-    }
-
-    const dato = JSON.parse(raw) as Proyecto;
-
-    if (!dato || !Array.isArray(dato.cuadras)) {
-      throw new Error('Formato inválido');
-    }
-
-    return {
+function normalizarDistribucion(dato: Distribucion): Distribucion {
+  if (!dato || !Array.isArray(dato.cuadras)) throw new Error('Formato inválido');
+  return {
       tianguis: dato.tianguis ?? null,
       anchoVisual: typeof dato.anchoVisual === 'number' && Number.isFinite(dato.anchoVisual)
           ? Math.max(1, Math.min(3, dato.anchoVisual)) : 1.75,
@@ -242,6 +269,19 @@ function cargarProyecto(): Proyecto {
             : []
       }))
     };
+
+}
+
+function cargarProyecto(): Proyecto {
+  try {
+    // No se elimina el almacenamiento v2: queda como respaldo de migración.
+    const raw = localStorage.getItem(ALMACEN) ?? localStorage.getItem(ALMACEN_ANTERIOR);
+    if (!raw) return { tianguis: null, cuadras: [], otrosTianguis: [] };
+    const dato = JSON.parse(raw) as Proyecto;
+    const activa = normalizarDistribucion(dato);
+    const otros = (Array.isArray(dato.otrosTianguis) ? dato.otrosTianguis : []).map(normalizarDistribucion)
+        .filter((d): d is DistribucionTianguis => d.tianguis !== null);
+    return { ...activa, otrosTianguis: otros };
 
   } catch (e) {
     console.warn('No se pudo cargar el proyecto:', e);
@@ -983,6 +1023,14 @@ function App() {
   });
   const grupoRef = useRef<{ inicio: Proyecto; tipo: 'division' | 'slider' } | null>(null);
   const [historial, setHistorial] = useState({ deshacer: 0, rehacer: 0 });
+  const [filtroDia, setFiltroDia] = useState<FiltroDia>('todos');
+  const [mostrarOtros, setMostrarOtros] = useState(true);
+  const [selectorAbierto, setSelectorAbierto] = useState(false);
+  const [busquedaTianguis, setBusquedaTianguis] = useState('');
+  const selectorTianguisRef = useRef<HTMLDivElement>(null);
+  const botonSelectorRef = useRef<HTMLButtonElement>(null);
+  const buscadorTianguisRef = useRef<HTMLInputElement>(null);
+  const [creandoTianguis, setCreandoTianguis] = useState(false);
 
   const [cuadraId, setCuadraId] =
       useState<string | null>(
@@ -1110,10 +1158,13 @@ function App() {
 
   }, [anchoCalle, seleccionMultiple]);
 
+  const todasIniciales = distribuciones(inicial);
+  const numeroTianguisRef = useRef(Math.max(0, ...todasIniciales.map(d => Number(d.tianguis.id.slice(1)) || 0)));
+  const cuadrasIniciales = inicial.tianguis ? todasIniciales.flatMap(d => d.cuadras) : [...inicial.cuadras, ...todasIniciales.flatMap(d => d.cuadras)];
   const numeroCuadraRef = useRef(
       Math.max(
           0,
-          ...inicial.cuadras.map(
+          ...cuadrasIniciales.map(
               c => Number(c.id.slice(1)) || 0
           )
       )
@@ -1122,7 +1173,7 @@ function App() {
   const numeroPuestoRef = useRef(
       Math.max(
           0,
-          ...inicial.cuadras.flatMap(
+          ...cuadrasIniciales.flatMap(
               c => c.puestos.flatMap(p => [
                 Number(p.id.slice(1)) || 0,
 
@@ -1133,6 +1184,43 @@ function App() {
           )
       )
   );
+
+  const todosTianguis = distribuciones(proyecto);
+  const visibles = todosTianguis.filter(d => coincideDia(d.tianguis, filtroDia));
+  const bloquearCambio = !listo || modo !== 'ninguno' || formularioAbierto;
+  const normalizarBusqueda = (valor: string) => valor.normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es').trim();
+  const consultaTianguis = normalizarBusqueda(busquedaTianguis);
+  const resultadosTianguis = visibles.filter(({ tianguis: t }) =>
+      normalizarBusqueda(`${t.nombre} ${t.dias.join(' ')} ${t.id}`).includes(consultaTianguis))
+      .sort((a, b) => a.tianguis.nombre.localeCompare(b.tianguis.nombre, 'es') ||
+          a.tianguis.id.localeCompare(b.tianguis.id, 'es', { numeric: true }));
+
+  function cerrarSelectorTianguis(devolverFoco = false) {
+    setSelectorAbierto(false);
+    setBusquedaTianguis('');
+    if (devolverFoco) botonSelectorRef.current?.focus({ preventScroll: true });
+  }
+
+  useEffect(() => {
+    if (!selectorAbierto) return;
+    buscadorTianguisRef.current?.focus({ preventScroll: true });
+    const fuera = (e: PointerEvent) => {
+      if (!selectorTianguisRef.current?.contains(e.target as Node)) {
+        setSelectorAbierto(false);
+        setBusquedaTianguis('');
+      }
+    };
+    document.addEventListener('pointerdown', fuera);
+    return () => document.removeEventListener('pointerdown', fuera);
+  }, [selectorAbierto]);
+
+  useEffect(() => {
+    if (bloquearCambio || menuContextual) {
+      setSelectorAbierto(false);
+      setBusquedaTianguis('');
+    }
+  }, [bloquearCambio, menuContextual]);
 
   const cuadraActual =
       proyecto.cuadras.find(
@@ -1171,6 +1259,7 @@ function App() {
         cid,
         aditivo
     ) => {
+      if (!proyectoRef.current.cuadras.some(c => c.id === cid && c.puestos.some(p => p.id === id))) return;
       const mismaCuadra = cid === cuadraId;
 
       setCuadraId(cid);
@@ -1232,6 +1321,15 @@ function App() {
     if (modo !== 'ninguno' || formularioAbierto) setMenuContextual(null);
   }, [modo, formularioAbierto]);
 
+  function abrirMenuTianguis(ids: string[], x: number, y: number) {
+    if (modoRef.current !== 'ninguno' || arrastreRef.current || arrastreIrregularRef.current?.destino || grupoRef.current) return false;
+    const existentes = new Set(distribuciones(proyectoRef.current).map(d => d.tianguis.id));
+    const tianguisIds = [...new Set(ids)].filter(id => existentes.has(id));
+    if (!tianguisIds.length) return false;
+    setMenuContextual({ x, y, cuadraId: '', puestoId: null, carriles: [], tianguisIds });
+    return true;
+  }
+
   function abrirMenuContextual(menu: MenuContextual) {
     if (modoRef.current !== 'ninguno' || arrastreRef.current || arrastreIrregularRef.current?.destino) return;
     const c = proyectoRef.current.cuadras.find(x => x.id === menu.cuadraId);
@@ -1256,9 +1354,52 @@ function App() {
   // Todas las ediciones pasan por aquí. Las instantáneas son inmutables;
   // no se ejecutan efectos secundarios dentro de actualizadores de React.
   function publicarProyecto(nuevo: Proyecto) {
+    const cambioActivo = proyectoRef.current.tianguis?.id !== nuevo.tianguis?.id;
     proyectoRef.current = nuevo;
     anchoRef.current = nuevo.anchoVisual ?? 1.75;
+    if (cambioActivo) {
+      const cid = nuevo.cuadras[0]?.id ?? null;
+      seleccionActualRef.current = { cuadraId: cid, seleccionados: [] };
+      setCuadraId(cid);
+      setSeleccionados([]);
+      setMenuContextual(null);
+    }
     setProyecto(nuevo);
+  }
+
+  function puedeCambiarActivo() {
+    return listo && modoRef.current === 'ninguno' && !formularioAbierto &&
+        !arrastreRef.current && !arrastreIrregularRef.current && !grupoRef.current;
+  }
+
+  function encuadrarTianguis(lista: Tianguis[]) {
+    const puntos = lista.flatMap(t => t.vertices);
+    if (!puntos.length) return;
+    const b = turf.bbox(turf.featureCollection(puntos.map(p => turf.point(p))));
+    mapaRef.current?.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 80, maxZoom: 17.5 });
+  }
+
+  function elegirTianguis(id: string | null) {
+    if (!puedeCambiarActivo()) return;
+    const actual = proyectoRef.current;
+    if ((actual.tianguis?.id ?? null) === id) return;
+    const nuevo = activarDistribucion(actual, id);
+    publicarProyecto(nuevo); // Navegación: no modifica el historial.
+    if (nuevo.tianguis) encuadrarTianguis([nuevo.tianguis]);
+    setMensaje(nuevo.tianguis ? `Editando «${nuevo.tianguis.nombre}».` : 'Ningún tianguis activo.');
+  }
+
+  function cambiarFiltroDia(dia: FiltroDia) {
+    if (!puedeCambiarActivo()) return;
+    setFiltroDia(dia);
+    const actual = proyectoRef.current;
+    const disponibles = distribuciones(actual).filter(d => coincideDia(d.tianguis, dia));
+    if (!actual.tianguis || !coincideDia(actual.tianguis, dia)) {
+      const nuevo = activarDistribucion(actual, disponibles[0]?.tianguis.id ?? null);
+      publicarProyecto(nuevo);
+    }
+    if (disponibles.length) encuadrarTianguis(disponibles.map(d => d.tianguis));
+    setMensaje(disponibles.length ? `${disponibles.length} tianguis para ${dia === 'todos' ? 'todos los días' : dia}.` : 'No hay tianguis en este día.');
   }
 
   function refrescarHistorial() {
@@ -1289,11 +1430,11 @@ function App() {
     }
   }
 
-  function cambiarProyecto(editar: (p: Proyecto) => Proyecto) {
+  function cambiarProyecto(editar: (p: Proyecto) => Proyecto, validarGeometria = true) {
     const anterior = proyectoRef.current;
     const nuevo = editar(anterior);
     if (nuevo === anterior || JSON.stringify(nuevo) === JSON.stringify(anterior)) return false;
-    const conflicto = conflictoIrregular(nuevo, nuevo.anchoVisual ?? 1.75);
+    const conflicto = validarGeometria ? conflictoIrregular(nuevo, nuevo.anchoVisual ?? 1.75) : null;
     if (conflicto) {
       setMensaje(conflicto);
       return false;
@@ -1350,7 +1491,12 @@ function App() {
     const nuevo = origen.pop();
     if (!nuevo) return;
     destino.push(proyectoRef.current);
+    const cambioActivo = proyectoRef.current.tianguis?.id !== nuevo.tianguis?.id;
     publicarProyecto(nuevo);
+    // Una operación de otro tianguis puede ser la última del historial global.
+    // Revela el tianguis recuperado si el filtro actual lo ocultaría.
+    setFiltroDia(dia => nuevo.tianguis && !coincideDia(nuevo.tianguis, dia) ? 'todos' : dia);
+    if (cambioActivo && nuevo.tianguis) encuadrarTianguis([nuevo.tianguis]);
     setMenuContextual(null);
     setSeleccionados([]);
     setCuadraId(id => nuevo.cuadras.some(c => c.id === id) ? id : nuevo.cuadras[0]?.id ?? null);
@@ -1601,9 +1747,20 @@ function App() {
       }
       const areaCuadra = encontrados.find(f => f.layer.id === 'cuadras-hitbox');
       const cuadra = proyectoRef.current.cuadras.find(a => a.id === areaCuadra?.properties?.cuadraId);
-      if (!cuadra) return false;
-      abrirMenuContextual({ x: clientX, y: clientY, cuadraId: cuadra.id, puestoId: null, carriles: [] });
-      return true;
+      if (cuadra) {
+        abrirMenuContextual({ x: clientX, y: clientY, cuadraId: cuadra.id, puestoId: null, carriles: [] });
+        return true;
+      }
+      // Los puestos y cuadras activos tienen prioridad. Fuera de ellos,
+      // reunir todos los tianguis visibles bajo el punto (incluidos coincidentes).
+      const capasTianguis = ['mancha-relleno', 'mancha-contorno',
+        'referencia-mancha-relleno', 'referencia-mancha-borde', 'referencia-centros-puntos']
+          .filter(id => mapa.getLayer(id));
+      if (!capasTianguis.length) return false;
+      const mercados = mapa.queryRenderedFeatures([x, y], { layers: capasTianguis });
+      const ids = mercados.map(f => f.properties?.tianguisId)
+          .filter((id): id is string => typeof id === 'string');
+      return abrirMenuTianguis(ids, clientX, clientY);
     }
 
     mapa.on('contextmenu', e => {
@@ -1710,6 +1867,9 @@ function App() {
       for (
           const id of [
         'mancha',
+        'referencia-mancha',
+        'referencia-puestos',
+        'referencia-centros',
         'borrador',
         'borrador-puntos',
         'guias',
@@ -1729,6 +1889,17 @@ function App() {
       // ---------------------------------------
       // MANCHA DEL TIANGUIS
       // ---------------------------------------
+
+      // Capas de referencia separadas: no participan en la edición geométrica.
+      // Su menú contextual solo ofrece acciones sobre el tianguis como entidad.
+      mapa.addLayer({ id: 'referencia-mancha-relleno', type: 'fill', source: 'referencia-mancha',
+        paint: { 'fill-color': '#64748B', 'fill-opacity': 0.13 } });
+      mapa.addLayer({ id: 'referencia-mancha-borde', type: 'line', source: 'referencia-mancha',
+        paint: { 'line-color': '#64748B', 'line-width': 2, 'line-dasharray': [3, 2], 'line-opacity': 0.8 } });
+      mapa.addLayer({ id: 'referencia-puestos-relleno', type: 'fill', source: 'referencia-puestos',
+        paint: { 'fill-color': '#64748B', 'fill-opacity': 0.16 } });
+      mapa.addLayer({ id: 'referencia-puestos-borde', type: 'line', source: 'referencia-puestos',
+        paint: { 'line-color': '#64748B', 'line-width': 1, 'line-opacity': 0.45 } });
 
       mapa.addLayer({
         id: 'mancha-relleno',
@@ -1773,6 +1944,9 @@ function App() {
           ]
         }
       });
+
+      mapa.addLayer({ id: 'referencia-centros-puntos', type: 'circle', source: 'referencia-centros',
+        paint: { 'circle-radius': 5, 'circle-color': '#64748B', 'circle-stroke-color': '#FFFFFF', 'circle-stroke-width': 1.5 } });
 
       // ---------------------------------------
       // PERÍMETRO EN CONSTRUCCIÓN
@@ -2410,7 +2584,7 @@ function App() {
       // CENTRAR EN TIANGUIS GUARDADO
       // ---------------------------------------
 
-      const guardado = cargarProyecto();
+      const guardado = proyectoRef.current;
 
       if (
           guardado.tianguis?.vertices.length &&
@@ -2430,6 +2604,8 @@ function App() {
               maxZoom: 17.5
             }
         );
+      } else {
+        encuadrarTianguis(distribuciones(guardado).map(d => d.tianguis));
       }
 
       setListo(true);
@@ -2666,10 +2842,28 @@ function App() {
 
         v && v.length >= 3
             ? turf.featureCollection([
-              poligono(v)
+              turf.feature(poligono(v).geometry, { tianguisId: perimetroPendiente ? '' : proyecto.tianguis?.id ?? '' })
             ])
             : turf.featureCollection([])
     );
+
+    // ---------------------------------------
+    // OTROS TIANGUIS (solo lectura, filtrados por día)
+    // ---------------------------------------
+    const referencias = mostrarOtros ? (proyecto.otrosTianguis ?? [])
+        .filter(d => coincideDia(d.tianguis, filtroDia)) : [];
+    poner('referencia-mancha', turf.featureCollection(referencias
+        .filter(d => d.tianguis.vertices.length >= 3)
+        .map(d => turf.feature(poligono(d.tianguis.vertices).geometry, { tianguisId: d.tianguis.id }))));
+    poner('referencia-centros', turf.featureCollection(referencias
+        .filter(d => d.tianguis.vertices.length >= 3)
+        .map(d => turf.feature(turf.pointOnFeature(poligono(d.tianguis.vertices)).geometry,
+            { tianguisId: d.tianguis.id }))));
+    const puestosReferencia = referencias.flatMap(d => d.cuadras.flatMap(c => {
+      const g = obtenerGuias(c, d.anchoVisual ?? 1.75);
+      return c.puestos.map(p => figuraPuesto(c, g, p));
+    }));
+    poner('referencia-puestos', turf.featureCollection(puestosReferencia));
 
     // ---------------------------------------
     // BORRADOR
@@ -2888,7 +3082,9 @@ function App() {
     anchoCalle,
     vertices,
     perimetroPendiente,
-    modo
+    modo,
+    filtroDia,
+    mostrarOtros
   ]);
 
   // ------------------------------------------------
@@ -2931,7 +3127,7 @@ function App() {
     if (
         !listo ||
         !m ||
-        !t ||
+        !t || modo !== 'ninguno' || formularioAbierto ||
         t.vertices.length < 3
     ) {
       return;
@@ -2952,6 +3148,13 @@ function App() {
 
     pin.getElement().style.cursor =
         'pointer';
+    pin.getElement().addEventListener('contextmenu', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (Date.now() < ignorarClickContextualRef.current) return;
+      popup?.remove();
+      abrirMenuTianguis([t.id], e.clientX, e.clientY);
+    });
 
     pin.getElement().addEventListener(
         'click',
@@ -2997,7 +3200,9 @@ function App() {
 
   }, [
     listo,
-    proyecto.tianguis
+    proyecto.tianguis,
+    modo,
+    formularioAbierto
   ]);
 
   // ------------------------------------------------
@@ -3099,17 +3304,22 @@ function App() {
     setMensaje(`Cuadra ${id} eliminada. Puedes deshacer el cambio.`);
   }
 
-  function eliminarTianguis() {
-    if (modoRef.current !== 'ninguno' || formularioAbierto) return;
+  function eliminarTianguis(id = proyectoRef.current.tianguis?.id) {
+    if (!puedeCambiarActivo() || !id) return;
     const actual = proyectoRef.current;
-    if (!actual.tianguis) return;
-    const cantidad = actual.cuadras.reduce((n, c) => n + c.puestos.length, 0);
-    if (!window.confirm(`¿Eliminar el tianguis «${actual.tianguis.nombre}», sus ${actual.cuadras.length} cuadras y ${cantidad} puestos? Puedes deshacer esta operación.`)) return;
-    cambiarProyecto(p => ({ tianguis: null, cuadras: [], anchoVisual: p.anchoVisual }));
-    setCuadraId(null);
-    setSeleccionados([]);
+    const objetivo = distribuciones(actual).find(d => d.tianguis.id === id);
+    if (!objetivo) return;
     setMenuContextual(null);
-    setMensaje('Tianguis eliminado. Puedes deshacer el cambio.');
+    const cantidad = objetivo.cuadras.reduce((n, c) => n + c.puestos.length, 0);
+    if (!window.confirm(`¿Eliminar el tianguis «${objetivo.tianguis.nombre}», sus ${objetivo.cuadras.length} cuadras y ${cantidad} puestos? Puedes deshacer esta operación.`)) return;
+    if (!cambiarProyecto(p => quitarDistribucion(p, filtroDia, id), false)) return;
+    const siguiente = proyectoRef.current;
+    if (actual.tianguis?.id === id) {
+      setCuadraId(siguiente.cuadras[0]?.id ?? null);
+      if (siguiente.tianguis) encuadrarTianguis([siguiente.tianguis]);
+      setSeleccionados([]);
+    }
+    setMensaje(`Tianguis «${objetivo.tianguis.nombre}» eliminado. Puedes deshacer el cambio.`);
   }
 
   function eliminarSeleccionados() {
@@ -3707,6 +3917,10 @@ function App() {
   }
 
   function comenzarPerimetro() {
+    if (!puedeCambiarActivo()) return;
+    setCreandoTianguis(true);
+    setMenuContextual(null);
+    setSeleccionados([]);
     verticesRef.current = [];
     setVertices([]);
 
@@ -3733,6 +3947,8 @@ function App() {
       return;
     }
 
+    const error = validarVerticesIrregulares(verticesRef.current);
+    if (error) { setMensaje(`Perímetro inválido: ${error.replace('Cerrar puesto', 'Cerrar perímetro').replace('del puesto', 'del perímetro')}`); return; }
     setPerimetroPendiente([
       ...verticesRef.current
     ]);
@@ -3753,7 +3969,7 @@ function App() {
     setForm({
       nombre: '',
       descripcion: '',
-      dias: ['Domingo'],
+      dias: [filtroDia === 'todos' ? 'Domingo' : filtroDia],
       apertura: '07:00',
       cierre: '16:00'
     });
@@ -3788,19 +4004,20 @@ function App() {
       return;
     }
 
-    cambiarProyecto(p => ({
-      ...p,
-
-      tianguis: {
-        id: p.tianguis?.id ?? 'T1',
-        nombre,
-        descripcion: form.descripcion,
-        dias: form.dias,
-        apertura: form.apertura,
-        cierre: form.cierre,
-        vertices: v
-      }
-    }));
+    const actual = proyectoRef.current;
+    const esNuevo = creandoTianguis;
+    if (!esNuevo && !actual.tianguis) return;
+    const t: Tianguis = {
+      id: esNuevo ? `T${numeroTianguisRef.current + 1}` : actual.tianguis!.id,
+      nombre, descripcion: form.descripcion, dias: [...form.dias],
+      apertura: form.apertura, cierre: form.cierre, vertices: v
+    };
+    const aplicado = cambiarProyecto(p => esNuevo ? incorporarDistribucion(p, t) : { ...p, tianguis: t }, false);
+    // Guardar los mismos datos al editar es una operación válida sin cambio.
+    if (esNuevo && !aplicado) return;
+    if (esNuevo) numeroTianguisRef.current++;
+    setCreandoTianguis(false);
+    setFiltroDia(dia => coincideDia(t, dia) ? dia : 'todos');
 
     setPerimetroPendiente(null);
     setFormularioAbierto(false);
@@ -3852,6 +4069,7 @@ function App() {
   }
 
   function cancelarDibujo() {
+    setCreandoTianguis(false);
     cuadraIrregularRef.current = null;
     modoRef.current = 'ninguno';
     setModo('ninguno');
@@ -3878,10 +4096,16 @@ function App() {
   // EDITAR TIANGUIS
   // ------------------------------------------------
 
-  function editarDatos() {
-    const t = proyecto.tianguis;
-
+  function editarDatos(id = proyectoRef.current.tianguis?.id) {
+    if (!puedeCambiarActivo() || !id) return;
+    const t = distribuciones(proyectoRef.current).find(d => d.tianguis.id === id)?.tianguis;
     if (!t) return;
+    // El formulario existente guarda sobre el tianguis activo. Activarlo
+    // antes de abrir evita editar accidentalmente otro tianguis.
+    if (id !== proyectoRef.current.tianguis?.id) elegirTianguis(id);
+    setMenuContextual(null);
+    setCreandoTianguis(false);
+    setPerimetroPendiente(null);
 
     setForm({
       nombre: t.nombre,
@@ -3943,41 +4167,110 @@ function App() {
             </button>
           </div>
 
-          <h4>1. Tianguis</h4>
-
-          {!proyecto.tianguis ? (
-              <button
-                  disabled={
-                      !listo ||
-                      modo !== 'ninguno'
-                  }
-                  onClick={comenzarPerimetro}
-              >
-                Dibujar perímetro
+          <h4>1. Tianguis ({todosTianguis.length})</h4>
+          <label htmlFor="filtro-dia">Visualizar por día</label>
+          <select id="filtro-dia" style={inputStyle} value={filtroDia}
+              disabled={bloquearCambio} onChange={e => { cerrarSelectorTianguis(); cambiarFiltroDia(e.target.value as FiltroDia); }}>
+            <option value="todos">Todos los días</option>
+            {DIAS.map(dia => <option key={dia} value={dia}>{dia}</option>)}
+          </select>
+          <label htmlFor="tianguis-activo">Tianguis activo para edición</label>
+          <div ref={selectorTianguisRef}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && selectorAbierto) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cerrarSelectorTianguis(true);
+                }
+              }}
+              onBlur={e => {
+                if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) cerrarSelectorTianguis();
+              }}>
+            <div style={{ display: 'flex', alignItems: 'stretch', gap: 6, marginTop: 5 }}>
+              <button type="button" id="tianguis-activo" ref={botonSelectorRef}
+                  aria-expanded={selectorAbierto} aria-controls={selectorAbierto ? 'selector-tianguis-resultados' : undefined}
+                  disabled={bloquearCambio} onClick={() => {
+                    if (selectorAbierto) cerrarSelectorTianguis();
+                    else { setMenuContextual(null); setBusquedaTianguis(''); setSelectorAbierto(true); }
+                  }}
+                  onContextMenu={e => {
+                    if (!proyecto.tianguis || bloquearCambio) return;
+                    e.preventDefault();
+                    abrirMenuTianguis([proyecto.tianguis.id], e.clientX, e.clientY);
+                  }}
+                  style={{ flex: 1, minWidth: 0, width: 'auto', margin: 0, padding: '8px 10px',
+                    display: 'flex', alignItems: 'center', gap: 8, textAlign: 'left',
+                    background: '#fff', color: '#222', border: '1px solid #9CA3AF', borderRadius: 6 }}>
+                <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                  <strong style={{ display: 'block' }}>{proyecto.tianguis?.nombre ?? 'Sin tianguis activo'}</strong>
+                  {proyecto.tianguis && <span style={{ display: 'block', fontSize: 12, color: '#475569', marginTop: 2 }}>
+                    {proyecto.tianguis.dias.join(', ')} · {proyecto.tianguis.apertura}–{proyecto.tianguis.cierre}
+                  </span>}
+                </span>
+                <span aria-hidden="true">{selectorAbierto ? '▴' : '▾'}</span>
               </button>
-          ) : (
-              <>
-                <strong>
-                  {proyecto.tianguis.nombre}
-                </strong>
-
-                <p className="nota">
-                  {proyecto.tianguis.dias.join(', ')}
-                  {' · '}
-                  {proyecto.tianguis.apertura}
-                  {'–'}
-                  {proyecto.tianguis.cierre}
-                </p>
-
-                <button disabled={modo !== 'ninguno'} onClick={editarDatos}>
-                  Editar datos
+              <button type="button" disabled={bloquearCambio || !proyecto.tianguis}
+                  aria-label="Opciones del tianguis activo" title="Opciones del tianguis activo"
+                  style={{ width: 36, flexShrink: 0, margin: 0, padding: 4 }}
+                  onClick={e => {
+                    if (!proyecto.tianguis) return;
+                    const r = e.currentTarget.getBoundingClientRect();
+                    abrirMenuTianguis([proyecto.tianguis.id], r.left, r.bottom);
+                  }}>⋯</button>
+            </div>
+            {selectorAbierto && <div id="selector-tianguis-resultados"
+                style={{ marginTop: 5, padding: 6, border: '1px solid #D1D5DB', borderRadius: 6, background: '#fff' }}>
+              <input ref={buscadorTianguisRef} type="search" aria-label="Buscar tianguis" placeholder="Buscar tianguis..."
+                  value={busquedaTianguis} onChange={e => setBusquedaTianguis(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && resultadosTianguis.length === 1) {
+                      e.preventDefault();
+                      elegirTianguis(resultadosTianguis[0].tianguis.id);
+                      cerrarSelectorTianguis(true);
+                    }
+                  }}
+                  style={{ ...inputStyle, boxSizing: 'border-box', marginTop: 0, marginBottom: 4 }}/>
+              <div style={{ fontSize: 11, color: '#64748B', padding: '3px 5px' }} aria-live="polite">
+                {resultadosTianguis.length} de {visibles.length} tianguis
+              </div>
+              <div style={{ maxHeight: 180, overflowY: 'auto', overscrollBehavior: 'contain' }}>
+                <button type="button" disabled={bloquearCambio} onClick={() => { elegirTianguis(null); cerrarSelectorTianguis(true); }}
+                    style={{ ...estiloOpcionMenu, background: !proyecto.tianguis ? '#DCEAFE' : 'transparent' }}>
+                  {!proyecto.tianguis ? '✓ ' : ''}Sin tianguis activo
                 </button>
-                <button disabled={modo !== 'ninguno' || formularioAbierto}
-                    style={{ color: '#B42318' }} onClick={eliminarTianguis}>
-                  Eliminar tianguis
-                </button>
-              </>
-          )}
+                {resultadosTianguis.map(({ tianguis: t }) => {
+                  const activo = proyecto.tianguis?.id === t.id;
+                  return <div key={t.id} style={{ display: 'flex', gap: 4, alignItems: 'center', borderTop: '1px solid #E5E7EB' }}
+                      onContextMenu={e => { e.preventDefault(); if (!bloquearCambio) abrirMenuTianguis([t.id], e.clientX, e.clientY); }}>
+                    <button type="button" disabled={bloquearCambio} aria-pressed={activo}
+                        onClick={() => { elegirTianguis(t.id); cerrarSelectorTianguis(true); }}
+                        style={{ ...estiloOpcionMenu, flex: 1, minWidth: 0, width: 'auto', overflowWrap: 'anywhere',
+                          background: activo ? '#DCEAFE' : 'transparent' }}>
+                      <span style={{ display: 'block' }}>{activo ? '✓ ' : ''}{t.nombre}</span>
+                      <span style={{ display: 'block', fontSize: 11, color: '#475569', marginTop: 2 }}>
+                        {t.dias.join(', ')} · {t.id}
+                      </span>
+                    </button>
+                    <button type="button" disabled={bloquearCambio} aria-label={`Opciones de ${t.nombre}`} title="Opciones del tianguis"
+                        style={{ width: 32, flexShrink: 0, padding: 4, margin: 0 }}
+                        onClick={e => { const r = e.currentTarget.getBoundingClientRect(); abrirMenuTianguis([t.id], r.left, r.bottom); }}>⋯</button>
+                  </div>;
+                })}
+                {!resultadosTianguis.length && <p className="nota" style={{ padding: '3px 6px' }}>No hay coincidencias.</p>}
+              </div>
+            </div>}
+          </div>
+          <label className="opcion-check">
+            <input type="checkbox" checked={mostrarOtros} onChange={e => setMostrarOtros(e.target.checked)} />
+            Mostrar otros tianguis como referencia
+          </label>
+          <button type="button" disabled={!listo || !visibles.length || bloquearCambio}
+              onClick={() => { setMostrarOtros(true); encuadrarTianguis(visibles.map(d => d.tianguis)); }}>
+            Ver tianguis del filtro en el mapa
+          </button>
+          <p className="nota">Verde: tianguis activo. Gris: otros tianguis, solo lectura.</p>
+          <button disabled={bloquearCambio} onClick={comenzarPerimetro}>+ Crear nuevo tianguis</button>
+          {!visibles.length && <p className="nota">No hay tianguis para este día.</p>}
 
           {modo === 'perimetro' && (
               <>
@@ -4008,7 +4301,7 @@ function App() {
               disabled={
                   !listo ||
                   !proyecto.tianguis ||
-                  modo !== 'ninguno'
+                  modo !== 'ninguno' || formularioAbierto
               }
               onClick={comenzarCuadra}
           >
@@ -4065,7 +4358,7 @@ function App() {
               </>
           )}
 
-          {cuadraActual && modo !== 'irregular' && (
+          {cuadraActual && modo === 'ninguno' && !formularioAbierto && (
               <>
                 <hr />
 
@@ -4515,7 +4808,7 @@ function App() {
         </aside>
 
         {/* MENÚ CONTEXTUAL DEL EDITOR */}
-        {menuContextual && cuadraActual?.id === menuContextual.cuadraId && (
+        {menuContextual && (!!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
             <div
                 ref={menuRef}
                 tabIndex={-1}
@@ -4542,6 +4835,29 @@ function App() {
                   outline: 'none'
                 }}
             >
+              {menuContextual.tianguisIds ? (
+                <>
+                  {menuContextual.tianguisIds.length > 1 && <div style={{ padding: '7px 9px', color: '#475569', fontWeight: 600 }}>Tianguis coincidentes</div>}
+                  {menuContextual.tianguisIds.map(id => {
+                    const t = todosTianguis.find(d => d.tianguis.id === id)?.tianguis;
+                    if (!t) return null;
+                    const activo = proyecto.tianguis?.id === id;
+                    return <div key={id} style={{ borderBottom: '1px solid #E5E7EB', paddingBottom: 4 }}>
+                      <div style={{ padding: '7px 9px', fontWeight: 600, color: '#475569' }}>{t.nombre}{activo ? ' · Activo' : ''}</div>
+                      <div style={{ padding: '0 9px 5px', fontSize: 12, color: '#64748B' }}>{t.dias.join(', ')} · {t.apertura}–{t.cierre}</div>
+                      {!activo && <button style={estiloOpcionMenu} disabled={bloquearCambio}
+                          onClick={() => { setMenuContextual(null); elegirTianguis(id); }}>Seleccionar como tianguis activo</button>}
+                      <button style={estiloOpcionMenu} disabled={bloquearCambio} onClick={() => editarDatos(id)}>Editar datos del tianguis</button>
+                      <button style={estiloOpcionMenu} disabled={bloquearCambio} onClick={() => {
+                        setMenuContextual(null);
+                        if (!activo) setMostrarOtros(true);
+                        encuadrarTianguis([t]);
+                      }}>Centrar en el mapa</button>
+                      <button style={{ ...estiloOpcionMenu, color: '#B42318' }} disabled={bloquearCambio} onClick={() => eliminarTianguis(id)}>Eliminar tianguis completo</button>
+                    </div>;
+                  })}
+                </>
+              ) : cuadraActual ? (<>
               <div style={{ padding: '7px 9px', fontWeight: 600, color: '#475569' }}>
                 {menuContextual.vertice !== undefined
                     ? `Vértice ${menuContextual.vertice + 1} · ${menuContextual.puestoId}`
@@ -4618,6 +4934,7 @@ function App() {
                 Eliminar cuadra completa
               </button>
               </>)}
+              </>) : null}
               <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
               <button style={estiloOpcionMenu} onClick={() => setMenuContextual(null)}>
                 Cerrar menú
@@ -4652,9 +4969,7 @@ function App() {
                   }}
               >
                 <h2>
-                  {proyecto.tianguis
-                      ? 'Editar tianguis'
-                      : 'Crear tianguis'}
+                  {creandoTianguis ? 'Crear tianguis' : 'Editar tianguis'}
                 </h2>
 
                 <label>Nombre</label>
@@ -4796,6 +5111,7 @@ function App() {
                     onClick={() => {
                       setFormularioAbierto(false);
                       setPerimetroPendiente(null);
+                      setCreandoTianguis(false);
                     }}
                 >
                   Cancelar
