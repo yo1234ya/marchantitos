@@ -19,7 +19,7 @@ type Linea = [Coordenada, Coordenada];
 type Guias = { a: Linea; b: Linea };
 type Tramo = { inicio: Coordenada; fin: Coordenada };
 type TipoCalle = 'local' | 'secundaria' | 'principal';
-type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra' | 'irregular' | 'editar-perimetro';
+type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra' | 'irregular' | 'editar-perimetro' | 'eje' | 'editar-eje';
 type EstadoTianguis = 'borrador' | 'publicado';
 type ModoCentral = 'doble' | 'sencilla' | 'ninguna';
 
@@ -49,13 +49,25 @@ type Puesto = {
   vertices?: Coordenada[];
 };
 
+type EjeComercial = { id: string; codigo: string; nombre: string; vertices: Coordenada[] };
+const EJE_INICIAL = 'eje-a';
+function ejeInicial(): EjeComercial {
+  return { id: EJE_INICIAL, codigo: 'A', nombre: '', vertices: [] };
+}
+
 type Cuadra = {
   id: string;
+  ejeId?: string;
+  calle?: string;
+  entreInicio?: string;
+  entreFin?: string;
   tramo: Tramo;
   tipoCalle: TipoCalle;
   recorte: number;
   anchoPerimetral: number;
   anchoCentral: number;
+  // Estaciones longitudinales en metros sobre el tramo original; independientes de las banquetas.
+  limitesCentrales?: [number, number];
   guiasManuales: Guias | null;
   modoCentral: ModoCentral;
   carrilesDesactivados: CarrilBase[];
@@ -67,6 +79,7 @@ type Tianguis = {
   nombre: string;
   descripcion: string;
   estado: EstadoTianguis;
+  ejes?: EjeComercial[];
   dias: string[];
   apertura: string;
   cierre: string;
@@ -153,6 +166,8 @@ type MenuContextual = {
   insercion?: { lado: number; punto: Coordenada };
   tianguisIds?: string[];
   perimetro?: true;
+  ejeId?: string;
+  verticeEje?: true;
 };
 
 const ALMACEN_ANTERIOR = 'marchantitos-editor-v2';
@@ -223,13 +238,15 @@ const ANCHOS_Z17: Record<string, number> = {
 
 function normalizarDistribucion(dato: Distribucion): Distribucion {
   if (!dato || !Array.isArray(dato.cuadras)) throw new Error('Formato inválido');
+  const ejes = dato.tianguis?.ejes?.length ? dato.tianguis.ejes : [ejeInicial()];
   return {
-      tianguis: dato.tianguis ? { ...dato.tianguis, estado: dato.tianguis.estado === 'publicado' ? 'publicado' : 'borrador' } : null,
+      tianguis: dato.tianguis ? { ...dato.tianguis, estado: dato.tianguis.estado === 'publicado' ? 'publicado' : 'borrador', ejes } : null,
       anchoVisual: typeof dato.anchoVisual === 'number' && Number.isFinite(dato.anchoVisual)
           ? Math.max(1, Math.min(3, dato.anchoVisual)) : 1.75,
 
       cuadras: dato.cuadras.map(c => ({
         ...c,
+        ejeId: ejes.some(e => e.id === c.ejeId) ? c.ejeId : ejes[0].id,
 
         modoCentral:
             c.modoCentral === 'sencilla' || c.modoCentral === 'ninguna'
@@ -240,6 +257,9 @@ function normalizarDistribucion(dato: Distribucion): Distribucion {
         recorte: Number.isFinite(c.recorte) ? c.recorte : 0,
 
         guiasManuales: c.guiasManuales ?? null,
+        limitesCentrales: Array.isArray(c.limitesCentrales) && c.limitesCentrales.length === 2 &&
+            c.limitesCentrales.every(Number.isFinite) && c.limitesCentrales[1] - c.limitesCentrales[0] >= 0.5
+            ? c.limitesCentrales : undefined,
 
         // Los proyectos guardados anteriormente conservan todos sus carriles.
         carrilesDesactivados: Array.isArray(c.carrilesDesactivados)
@@ -446,6 +466,10 @@ function marcoCuadra(c: Cuadra) {
   };
 }
 
+function limitesCentrales(c: Cuadra, largo = marcoCuadra(c).largo): [number, number] {
+  return c.limitesCentrales ?? [largo * c.recorte / 100, largo * (1 - c.recorte / 100)];
+}
+
 type CarrilGeometrico = Exclude<Carril, 'Irregular'>;
 type ExtremosCarril = { inicio: Linea; fin: Linea };
 
@@ -454,14 +478,13 @@ function lerp(a: Coordenada, b: Coordenada, f: number): Coordenada {
 }
 
 // Cada perimetral usa exclusivamente SU guía y su normal. Los centrales
-// mantienen estaciones longitudinales fijas del tramo original; las guías
+// mantienen estaciones longitudinales propias, inicialmente las del tramo original; las guías
 // se prolongan matemáticamente para calcular el centro, aunque una sea corta.
 function geometriaCarriles(c: Cuadra, g: Guias): Record<CarrilGeometrico, ExtremosCarril> {
   const m = marcoCuadra(c);
   const a: Linea = [m.local(g.a[0]), m.local(g.a[1])];
   const b: Linea = [m.local(g.b[0]), m.local(g.b[1])];
-  const x0 = m.largo * c.recorte / 100;
-  const x1 = m.largo * (1 - c.recorte / 100);
+  const [x0, x1] = limitesCentrales(c, m.largo);
   const convertir = (l: Linea): Linea => [m.global(l[0]), m.global(l[1])];
   const perimetral = (l: Linea, lado: -1 | 1): ExtremosCarril => {
     const dx = l[1][0] - l[0][0], dy = l[1][1] - l[0][1];
@@ -532,7 +555,7 @@ function guiasValidas(c: Cuadra, g: Guias): boolean {
   if ([a, b].some(l => l[1][0] - l[0][0] < 0.5)) return false;
   const y = (l: Coordenada[], x: number) => l[0][1] +
       (x - l[0][0]) * (l[1][1] - l[0][1]) / (l[1][0] - l[0][0]);
-  return [m.largo * c.recorte / 100, m.largo * (1 - c.recorte / 100)]
+  return [m.largo * c.recorte / 100, m.largo * (1 - c.recorte / 100), ...limitesCentrales(c, m.largo)]
       .every(x => y(b, x) - y(a, x) >= 0.5);
 }
 
@@ -1015,10 +1038,85 @@ function conservarPuestosAlProlongar(
   });
 }
 
+// Ambas filas centrales comparten sus estaciones: cualquier remapeo mantiene
+// alineadas las piezas de los puestos fusionados entre filas.
+function ajustarLongitudCentral(proyecto: Proyecto, c: Cuadra, g: Guias,
+    extremos: [number, number]): Cuadra {
+  const nuevo: Cuadra = { ...c, limitesCentrales: extremos };
+  const [a, b] = limitesCentrales(c);
+  const [x, y] = extremos;
+  if (x > a + 1e-6 || y < b - 1e-6 || y - x <= b - a + 1e-6) return nuevo;
+  const centrales = carrilesDe(c).filter(esCentral);
+  if (!centrales.some(carril => intervalosIrregulares(proyecto, nuevo, g, carril).length)) return nuevo;
+  const f = (v: number) => Math.max(0, Math.min(1, (a + v * (b - a) - x) / (y - x)));
+  return { ...nuevo, puestos: c.puestos.map(p => {
+    if (!esCentral(p.carril)) return p;
+    if (p.partes?.length) {
+      const partes = p.partes.map(q => esCentral(q.carril) ? { ...q, desde: f(q.desde), hasta: f(q.hasta) } : q);
+      return { ...p, partes, desde: Math.min(...partes.map(q => q.desde)), hasta: Math.max(...partes.map(q => q.hasta)) };
+    }
+    return { ...p, desde: f(p.desde), hasta: f(p.hasta) };
+  }) };
+}
+
 // --------------------------------------------------
 // COMPONENTE PRINCIPAL
 // --------------------------------------------------
 
+// Ejes: referencias calculadas, nunca sustituyen la geometría de una cuadra.
+function ejesDe(t: Tianguis | null): EjeComercial[] {
+  return t ? (t.ejes?.length ? t.ejes : [ejeInicial()]) : [];
+}
+function codigoEje(n: number): string {
+  let codigo = '';
+  for (let k = n; k > 0; k = Math.floor((k - 1) / 26)) codigo = String.fromCharCode(65 + (k - 1) % 26) + codigo;
+  return codigo;
+}
+function validarEje(v: Coordenada[]): string | null {
+  if (v.length < 2) return 'El eje necesita al menos dos vértices.';
+  if (v.some(p => !Number.isFinite(p[0]) || !Number.isFinite(p[1]) || Math.abs(p[1]) >= 90) ||
+      new Set(v.map(p => p.join(','))).size !== v.length) return 'Evita coordenadas inválidas o vértices repetidos.';
+  if (v.some((p,i) => i > 0 && turf.distance(turf.point(v[i-1]), turf.point(p), { units: 'meters' }) < .05)) return 'Los vértices están demasiado juntos.';
+  try { if (turf.kinks(turf.lineString(v)).features.length) return 'El eje no debe cruzarse consigo mismo.'; }
+  catch { return 'El trazado del eje no es válido.'; }
+  return null;
+}
+function centroCuadra(c: Cuadra): Coordenada {
+  return [(c.tramo.inicio[0]+c.tramo.fin[0])/2,(c.tramo.inicio[1]+c.tramo.fin[1])/2];
+}
+function posicionEje(v: Coordenada[], p: Coordenada): { orden: number; fuera: boolean } {
+  if (v.length < 2) return { orden: p[0], fuera: false };
+  const escala = Math.cos(v[0][1] * Math.PI / 180);
+  let acumulado = 0, mejorDistancia = Infinity, orden = 0, fuera = false;
+  for (let i=0; i<v.length-1; i++) {
+    const a=v[i], b=v[i+1];
+    const dx=(b[0]-a[0])*escala, dy=b[1]-a[1];
+    const largo=Math.hypot(dx,dy);
+    if (largo < 1e-12) continue;
+    const px=(p[0]-a[0])*escala, py=p[1]-a[1];
+    const t=(px*dx+py*dy)/(largo*largo);
+    const limitado=Math.max(0,Math.min(1,t));
+    const dist=Math.hypot(px-limitado*dx,py-limitado*dy);
+    if (dist < mejorDistancia) {
+      mejorDistancia=dist;
+      const extension = (i===0 && t<0) || (i===v.length-2 && t>1);
+      orden=acumulado+(extension?t:limitado)*largo;
+      fuera=extension;
+    }
+    acumulado+=largo;
+  }
+  return {orden,fuera};
+}
+function referenciasCuadras(t: Tianguis | null, cuadras: Cuadra[]) {
+  const referencias = new Map<string, {codigo: string; fuera: boolean; provisional: boolean}>();
+  for (const eje of ejesDe(t)) {
+    const orden = cuadras.filter(c => (c.ejeId ?? EJE_INICIAL) === eje.id).map(c => ({c, centro: centroCuadra(c)}))
+      .map(x => ({...x, ...posicionEje(eje.vertices,x.centro)}))
+      .sort((a,b) => a.orden-b.orden || a.centro[1]-b.centro[1] || a.centro[0]-b.centro[0] || a.c.id.localeCompare(b.c.id));
+    orden.forEach((x,i) => referencias.set(x.c.id,{codigo: `${eje.codigo}-C${String(i+1).padStart(2,'0')}`, fuera:x.fuera, provisional:eje.vertices.length<2}));
+  }
+  return referencias;
+}
 function App() {
   const inicial = useMemo(
       cargarProyecto,
@@ -1040,6 +1138,11 @@ function App() {
   const botonSelectorRef = useRef<HTMLButtonElement>(null);
   const buscadorTianguisRef = useRef<HTMLInputElement>(null);
   const [creandoTianguis, setCreandoTianguis] = useState(false);
+  const [ejeSeleccionado, setEjeSeleccionado] = useState<string>(EJE_INICIAL);
+  const [mostrarEjes, setMostrarEjes] = useState(true);
+  const ejeSeleccionadoRef = useRef(EJE_INICIAL);
+  const ejeEdicionRef = useRef<string | null>(null);
+  const [nombreEje, setNombreEje] = useState('');
 
   const [cuadraId, setCuadraId] =
       useState<string | null>(
@@ -1194,6 +1297,14 @@ function App() {
       )
   );
 
+  const ejes = ejesDe(proyecto.tianguis);
+  const ejeActivo = ejes.find(e => e.id === ejeSeleccionado) ?? ejes[0];
+  const referencias = referenciasCuadras(proyecto.tianguis, proyecto.cuadras);
+  const referenciaCuadra = (c: Cuadra) => referencias.get(c.id)?.codigo ?? c.id;
+  useEffect(() => {
+    ejeSeleccionadoRef.current = ejeActivo?.id ?? EJE_INICIAL;
+    if (ejeActivo && ejeSeleccionado !== ejeActivo.id) setEjeSeleccionado(ejeActivo.id);
+  }, [ejeActivo?.id, ejeSeleccionado]);
   const todosTianguis = distribuciones(proyecto);
   const visibles = todosTianguis.filter(d => coincideDia(d.tianguis, filtroDia));
   const bloquearCambio = !listo || modo !== 'ninguno' || formularioAbierto;
@@ -1367,6 +1478,8 @@ function App() {
     proyectoRef.current = nuevo;
     anchoRef.current = nuevo.anchoVisual ?? 1.75;
     if (cambioActivo) {
+      const eje = ejesDe(nuevo.tianguis)[0]?.id ?? EJE_INICIAL;
+      ejeSeleccionadoRef.current = eje; setEjeSeleccionado(eje);
       const cid = nuevo.cuadras[0]?.id ?? null;
       seleccionActualRef.current = { cuadraId: cid, seleccionados: [] };
       setCuadraId(cid);
@@ -1709,6 +1822,18 @@ function App() {
 
     // El punto de MapLibre usa coordenadas relativas al contenedor del mapa.
     function menuEnPunto(x: number, y: number, clientX: number, clientY: number) {
+      if (modoRef.current === 'editar-eje') {
+        const v = verticesRef.current;
+        let mejor: (NonNullable<ReturnType<typeof proyectarSobreSegmento>> & {lado:number}) | null = null;
+        for (let i=0;i<v.length-1;i++) {
+          const q=proyectarSobreSegmento({x,y},mapa.project(v[i]),mapa.project(v[i+1]));
+          if(q && (!mejor || q.distancia<mejor.distancia)) mejor={...q,lado:i};
+        }
+        if (!mejor || mejor.distancia>TOL_BORDE_PX || mejor.distanciaExtremos<MIN_DISTANCIA_VERTICE_PX) return false;
+        const p=mapa.unproject([mejor.x,mejor.y]);
+        setMenuContextual({x:clientX,y:clientY,cuadraId:'',puestoId:null,carriles:[],ejeId:ejeEdicionRef.current ?? undefined,verticeEje:true,insercion:{lado:mejor.lado,punto:[p.lng,p.lat]}});
+        return true;
+      }
       if (modoRef.current === 'editar-perimetro') {
         const borde = buscarBordeIrregular(verticesRef.current, { x, y }, v => mapa.project(v));
         if (!borde) return false;
@@ -1750,6 +1875,14 @@ function App() {
             carriles: [...new Set(piezas(p).map(a => a.carril))]
                 .filter(a => carrilesDe(c).includes(a))
           });
+          return true;
+        }
+      }
+      if (mapa.getLayer('ejes-hitbox')) {
+        const eje = mapa.queryRenderedFeatures([x,y], {layers:['ejes-hitbox']})[0]?.properties?.ejeId;
+        if (typeof eje === 'string' && ejesDe(proyectoRef.current.tianguis).some(a=>a.id===eje)) {
+          setEjeSeleccionado(eje); ejeSeleccionadoRef.current=eje;
+          setMenuContextual({x:clientX,y:clientY,cuadraId:'',puestoId:null,carriles:[],ejeId:eje});
           return true;
         }
       }
@@ -1890,6 +2023,8 @@ function App() {
         'borrador',
         'borrador-puntos',
         'guias',
+        'ejes',
+        'ejes-extremos',
         'cuadras-hitbox',
         'carriles-hitbox',
         'puestos',
@@ -2026,6 +2161,9 @@ function App() {
       // GUÍAS DE CUADRAS
       // ---------------------------------------
 
+      mapa.addLayer({id:'ejes-lineas',type:'line',source:'ejes',paint:{'line-color':['case',['get','activo'],'#2563EB','#64748B'],'line-width':['case',['get','activo'],3,2],'line-dasharray':[3,2]}});
+      mapa.addLayer({id:'ejes-hitbox',type:'line',source:'ejes',paint:{'line-color':'#2563EB','line-opacity':0.01,'line-width':12}});
+      mapa.addLayer({id:'ejes-extremos',type:'circle',source:'ejes-extremos',paint:{'circle-radius':5,'circle-color':['case',['get','inicio'],'#2563EB','#F59E0B'],'circle-stroke-color':'#FFFFFF','circle-stroke-width':1.5}});
       mapa.addLayer({
         id: 'guias-lineas',
         type: 'line',
@@ -2672,6 +2810,14 @@ function App() {
         e.lngLat.lat
       ];
 
+      if (modoRef.current === 'eje') {
+        const nuevos = [...verticesRef.current,p];
+        verticesRef.current=nuevos; setVertices(nuevos);
+        setMensaje(`${nuevos.length} vértices del eje. Guarda al terminar.`); return;
+      }
+      if (modoRef.current === 'editar-eje') {
+        menuEnPunto(e.point.x,e.point.y,e.originalEvent.clientX,e.originalEvent.clientY); return;
+      }
       if (modoRef.current === 'editar-perimetro') {
         menuEnPunto(e.point.x, e.point.y, e.originalEvent.clientX, e.originalEvent.clientY);
         return;
@@ -2733,6 +2879,7 @@ function App() {
 
             {
               id,
+              ejeId: ejeSeleccionadoRef.current,
 
               tramo: {
                 inicio,
@@ -2931,13 +3078,16 @@ function App() {
     poner(
         'borrador-puntos',
         turf.featureCollection(
-            (modo === 'editar-perimetro' ? [] : vertices).map(p => turf.point(p))
+            (modo === 'editar-perimetro' || modo === 'editar-eje' ? [] : vertices).map(p => turf.point(p))
         )
     );
 
     // ---------------------------------------
     // GUÍAS DE TODAS LAS CUADRAS
     // ---------------------------------------
+    const ejesMapa = mostrarEjes && modo !== 'perimetro' ? ejesDe(proyecto.tianguis).filter(e => e.vertices.length >= 2 && !((modo === 'editar-eje' || modo === 'eje') && e.id === ejeEdicionRef.current)) : [];
+    poner('ejes',turf.featureCollection(ejesMapa.map(e=>turf.lineString(e.vertices,{ejeId:e.id,activo:e.id===ejeActivo?.id}))));
+    poner('ejes-extremos',turf.featureCollection(ejesMapa.flatMap(e=>[turf.point(e.vertices[0],{inicio:true}),turf.point(e.vertices[e.vertices.length-1],{inicio:false})])));
 
     const guias =
         proyecto.cuadras.flatMap(c => {
@@ -3130,7 +3280,7 @@ function App() {
     perimetroPendiente,
     modo,
     filtroDia,
-    mostrarOtros
+    mostrarOtros, mostrarEjes, ejeActivo?.id
   ]);
 
   // ------------------------------------------------
@@ -3720,6 +3870,58 @@ function App() {
     }
 
     // ---------------------------------------
+    // EXTREMOS LONGITUDINALES DEL TRAMO CENTRAL
+    // ---------------------------------------
+    if (carrilesDe(c).some(esCentral)) {
+      const centro = (cuadra: Cuadra, guias: Guias, extremo: 0 | 1): Coordenada =>
+          seccion(cuadra, guias, extremo)['Central A'][1];
+      for (const extremo of [0, 1] as const) {
+        const el = document.createElement('div');
+        el.title = `Ajustar longitud central: ${extremo === 0 ? 'inicio' : 'fin'}`;
+        Object.assign(el.style, {
+          width: '15px', height: '15px', borderRadius: '50%', background: '#fff',
+          border: '3px solid #516FAD', boxShadow: '0 1px 4px #0005', cursor: 'grab'
+        });
+        const original = centro(c, g, extremo);
+        const marker = new Marker({ element: el, draggable: true, anchor: 'center' })
+            .setLngLat(original).addTo(m);
+        const calcular = (actual: Cuadra, guias: Guias): [number, number] | null => {
+          const p = marker.getLngLat();
+          const x = marcoCuadra(actual).local([p.lng, p.lat])[0];
+          const limites: [number, number] = [...limitesCentrales(actual)];
+          limites[extremo] = x;
+          if (!Number.isFinite(x) || limites[1] - limites[0] < 0.5 ||
+              !guiasValidas({ ...actual, limitesCentrales: limites }, guias)) return null;
+          return limites;
+        };
+        marker.on('drag', () => {
+          const limites = calcular(c, g);
+          if (limites) marker.setLngLat(centro({ ...c, limitesCentrales: limites }, g, extremo));
+        });
+        marker.on('dragend', () => {
+          const aplicado = actualizarCuadra(c.id, actual => {
+            const guias = obtenerGuias(actual, anchoRef.current);
+            const limites = calcular(actual, guias);
+            if (!limites) {
+              setMensaje('El tramo central no puede invertirse ni quedar por debajo de 0.5 m o atravesar guías cruzadas.');
+              return actual;
+            }
+            if (Math.abs(limites[extremo] - limitesCentrales(actual)[extremo]) < 1e-4) return actual;
+            try {
+              return ajustarLongitudCentral(proyectoRef.current, actual, guias, limites);
+            } catch {
+              setMensaje('No se pudo comprobar el espacio libre del tramo central.');
+              return actual;
+            }
+          });
+          if (!aplicado) marker.setLngLat(original);
+          else setMensaje('Longitud central ajustada. Puedes deshacer el cambio.');
+        });
+        nuevos.push(marker);
+      }
+    }
+
+    // ---------------------------------------
     // VÉRTICES DEL PUESTO IRREGULAR SELECCIONADO
     // ---------------------------------------
     const irregular = seleccionados.length === 1
@@ -3933,7 +4135,7 @@ function App() {
     const nuevos = verticesRef.current.slice(0, -1);
     verticesRef.current = nuevos;
     setVertices(nuevos);
-    setMensaje(`${nuevos.length} vértices. Continúa el trazado o pulsa «Cerrar puesto».`);
+    setMensaje(`${nuevos.length} vértices. Continúa el trazado o pulsa «${modoRef.current === 'eje' ? 'Guardar eje' : 'Cerrar puesto'}».`);
   }
 
   function cerrarPuestoIrregular() {
@@ -4073,6 +4275,87 @@ function App() {
     return () => nodos.forEach(n => n.remove());
   }, [listo, modo, vertices]);
 
+  function iniciarEje(id?: string) {
+    if (!puedeCambiarActivo() || !proyectoRef.current.tianguis) return;
+    const e = ejesDe(proyectoRef.current.tianguis).find(a=>a.id===id);
+    if (id && !e) return;
+    setMenuContextual(null); setSeleccionados([]); setMostrarEjes(true);
+    ejeEdicionRef.current=e?.id ?? null;
+    setNombreEje(e?.nombre ?? '');
+    const copia=e?.vertices.map((v):Coordenada=>[...v]) ?? [];
+    verticesRef.current=copia; setVertices(copia);
+    const nuevoModo: ModoDibujo=copia.length>=2?'editar-eje':'eje';
+    modoRef.current=nuevoModo; setModo(nuevoModo);
+    mapaRef.current?.getCanvas().style.setProperty('cursor','crosshair');
+    setMensaje(nuevoModo==='eje'?'Marca el origen y los puntos del recorrido hasta su final.':'Arrastra nodos o pulsa un segmento para insertar otro. Guarda al terminar.');
+  }
+  function guardarEje() {
+    if (!['eje','editar-eje'].includes(modoRef.current) || !proyectoRef.current.tianguis) return;
+    const v=verticesRef.current;
+    const error=validarEje(v); if(error){setMensaje(error);return;}
+    const actuales=ejesDe(proyectoRef.current.tianguis);
+    const anterior=actuales.find(e=>e.id===ejeEdicionRef.current);
+    let n=1; while(actuales.some(e=>e.codigo===codigoEje(n))) n++;
+    const eje: EjeComercial={id:anterior?.id ?? crypto.randomUUID(),codigo:anterior?.codigo ?? codigoEje(n),nombre:nombreEje.trim(),vertices:v.map((p):Coordenada=>[...p])};
+    cambiarProyecto(p=>p.tianguis?{...p,tianguis:{...p.tianguis,ejes:anterior?actuales.map(e=>e.id===eje.id?eje:e):[...actuales,eje]}}:p,false);
+    ejeSeleccionadoRef.current=eje.id; setEjeSeleccionado(eje.id);
+    cancelarDibujo(); setMensaje(`Eje ${eje.codigo} guardado. Las cuadras conservan su geometría.`);
+  }
+  function editarEje(id:string, editar:(e:EjeComercial)=>EjeComercial) {
+    if(!puedeCambiarActivo())return;
+    cambiarProyecto(p=>p.tianguis?{...p,tianguis:{...p.tianguis,ejes:ejesDe(p.tianguis).map(e=>e.id===id?editar(e):e)}}:p,false);
+    setMenuContextual(null);
+  }
+  function eliminarEje(id:string) {
+    if(!puedeCambiarActivo())return;
+    const p=proyectoRef.current, lista=ejesDe(p.tianguis);
+    if(lista.length<=1 || p.cuadras.some(c=>(c.ejeId??EJE_INICIAL)===id)){setMensaje('Conserva al menos un eje y reasigna las cuadras antes de eliminarlo.');return;}
+    if(!window.confirm('¿Eliminar este eje vacío? Puedes deshacerlo.'))return;
+    cambiarProyecto(p=>p.tianguis?{...p,tianguis:{...p.tianguis,ejes:ejesDe(p.tianguis).filter(e=>e.id!==id)}}:p,false);
+    setMenuContextual(null);
+  }
+  function modificarVerticesEje(v:Coordenada[]) {
+    const error=validarEje(v); if(error){setMensaje(error);return false;}
+    verticesRef.current=v; setVertices(v); setMenuContextual(null); return true;
+  }
+  function operarVerticeEje(menu:MenuContextual, accion:'insertar'|'quitar') {
+    if(modoRef.current!=='editar-eje')return;
+    const v=verticesRef.current;
+    const nuevos=accion==='quitar' && menu.vertice!==undefined && v.length>2?v.filter((_,i)=>i!==menu.vertice):accion==='insertar' && menu.insercion && menu.insercion.lado<v.length-1?insertarVerticeIrregular(v,menu.insercion.lado,menu.insercion.punto):null;
+    if(nuevos)modificarVerticesEje(nuevos); else setMensaje('El eje debe conservar al menos dos vértices.');
+  }
+  useEffect(()=>{
+    const m=mapaRef.current;
+    if(!listo || !m || modo!=='editar-eje')return;
+    const nodos=vertices.map((v,i)=>{
+      const el=document.createElement('button'); el.type='button'; el.className='nodo-perimetro'; el.style.borderColor='#2563EB'; el.title=`Vértice ${i+1} del eje`;
+      const marker=new Marker({element:el,draggable:true,anchor:'center'}).setLngLat(v).addTo(m);
+      const propuesta=()=>{const p=marker.getLngLat();return verticesRef.current.map((a,j):Coordenada=>j===i?[p.lng,p.lat]:a);};
+      const vista=(p:Coordenada[])=>{const src=m.getSource('borrador') as GeoJSONSource|undefined;if(src)void src.setData(turf.featureCollection([turf.lineString(p)]));};
+      marker.on('drag',()=>vista(propuesta()));
+      marker.on('dragend',()=>{if(!modificarVerticesEje(propuesta())){marker.setLngLat(verticesRef.current[i]);vista(verticesRef.current);}});
+      const menu=(x:number,y:number)=>setMenuContextual({x,y,cuadraId:'',puestoId:null,carriles:[],ejeId:ejeEdicionRef.current??undefined,verticeEje:true,vertice:i});
+      el.addEventListener('contextmenu',e=>{e.preventDefault();e.stopPropagation();menu(e.clientX,e.clientY);});
+      el.addEventListener('click',e=>{e.stopPropagation();const r=el.getBoundingClientRect();menu(r.right,r.bottom);});
+      return marker;
+    });
+    return()=>nodos.forEach(n=>n.remove());
+  },[listo,modo,vertices]);
+  function cambiarDatosCuadra(id:string,datos:Partial<Pick<Cuadra,'ejeId'|'calle'|'entreInicio'|'entreFin'>>) {
+    if(!puedeCambiarActivo())return;
+    cambiarProyecto(p=>({...p,cuadras:p.cuadras.map(c=>c.id===id?{...c,...datos}:c)}),false);
+  }
+
+  useEffect(()=>{
+    const m=mapaRef.current;
+    if(!listo || !m || !mostrarEjes || modo!=='ninguno' || zoom<16)return;
+    const etiquetas=proyecto.cuadras.map(c=>{
+      const el=document.createElement('span');el.textContent=referencias.get(c.id)?.codigo??c.id;
+      Object.assign(el.style,{pointerEvents:'none',font:'bold 11px Arial',background:'#fffE',color:'#1e3a8a',border:'1px solid #bfdbfe',borderRadius:'3px',padding:'2px 4px'});
+      return new Marker({element:el,anchor:'bottom',offset:[0,-8]}).setLngLat(centroCuadra(c)).addTo(m);
+    });return()=>etiquetas.forEach(m=>m.remove());
+  },[listo,proyecto,modo,mostrarEjes,zoom]);
+
   function comenzarPerimetro() {
     if (!puedeCambiarActivo()) return;
     setCreandoTianguis(true);
@@ -4168,7 +4451,8 @@ function App() {
       id: esNuevo ? `T${numeroTianguisRef.current + 1}` : actual.tianguis!.id,
       nombre, descripcion: form.descripcion, dias: [...form.dias],
       apertura: form.apertura, cierre: form.cierre, vertices: v,
-      estado: esNuevo ? 'borrador' : actual.tianguis!.estado
+      estado: esNuevo ? 'borrador' : actual.tianguis!.estado,
+      ejes: esNuevo ? [ejeInicial()] : ejesDe(actual.tianguis)
     };
     const aplicado = cambiarProyecto(p => esNuevo ? incorporarDistribucion(p, t) : { ...p, tianguis: t }, false);
     // Guardar los mismos datos al editar es una operación válida sin cambio.
@@ -4208,6 +4492,7 @@ function App() {
     if (!proyectoRef.current.tianguis || !puedeCambiarActivo()) return;
 
     primerPuntoRef.current = null;
+    ejeSeleccionadoRef.current = ejeActivo?.id ?? EJE_INICIAL;
 
     modoRef.current = 'cuadra';
     setModo('cuadra');
@@ -4229,6 +4514,7 @@ function App() {
   function cancelarDibujo() {
     setMenuContextual(null);
     setCreandoTianguis(false);
+    ejeEdicionRef.current = null;
     cuadraIrregularRef.current = null;
     modoRef.current = 'ninguno';
     setModo('ninguno');
@@ -4470,8 +4756,31 @@ function App() {
 
           <hr />
 
+          {proyecto.tianguis && <section>
+            <h4>2. Ejes comerciales ({ejes.length})</h4>
+            <label htmlFor="eje-activo">Eje activo para nuevas cuadras</label>
+            <div style={{display:'flex',gap:5,alignItems:'center'}}>
+              <select id="eje-activo" style={{flex:1,minWidth:0}} disabled={bloquearCambio} value={ejeActivo?.id ?? ''} onChange={e=>{ejeSeleccionadoRef.current=e.target.value;setEjeSeleccionado(e.target.value);}}>
+                {ejes.map(e=><option key={e.id} value={e.id}>{e.codigo} — {e.nombre || 'Sin nombre'}{e.vertices.length<2?' (sin trazado)':''}</option>)}
+              </select>
+              <button type="button" title="Opciones del eje" disabled={bloquearCambio || !ejeActivo} style={{width:32,margin:0}} onClick={e=>{if(!ejeActivo)return;const r=e.currentTarget.getBoundingClientRect();setMenuContextual({x:r.left,y:r.bottom,cuadraId:'',puestoId:null,carriles:[],ejeId:ejeActivo.id});}}>⋯</button>
+            </div>
+            <label className="opcion-check"><input type="checkbox" checked={mostrarEjes} onChange={e=>setMostrarEjes(e.target.checked)}/>Mostrar trazados de ejes</label>
+            <p className="nota">Azul: inicio · Naranja: final. {ejeActivo?.vertices.length===0?'Numera provisionalmente hasta trazar el eje.':''}</p>
+            {ejeActivo && <button disabled={bloquearCambio} onClick={()=>iniciarEje(ejeActivo.id)}>{ejeActivo.vertices.length>=2?'Editar trazado del eje':'Trazar eje '+ejeActivo.codigo}</button>}
+            <button disabled={bloquearCambio} onClick={()=>iniciarEje()}>＋ Crear otro eje</button>
+            {(modo==='eje'||modo==='editar-eje') && <div className="edicion-perimetro">
+              <h4>{modo==='eje'?'Trazar eje':'Editar eje'}</h4>
+              <label>Nombre del eje / calle</label><input style={inputStyle} value={nombreEje} onChange={e=>setNombreEje(e.target.value)} placeholder="Nombre de la calle"/>
+              <p className="nota">{vertices.length} vértices. {modo==='eje'?'Marca desde el origen hacia el final.':'Arrastra nodos o pulsa un segmento para insertar un vértice.'}</p>
+              {modo==='eje' && <button disabled={!vertices.length} onClick={quitarUltimoVertice}>Quitar último vértice</button>}
+              {modo==='editar-eje' && <><button onClick={()=>modificarVerticesEje([...verticesRef.current].reverse())}>Invertir sentido</button><button onClick={()=>{modoRef.current='eje';setModo('eje');setMensaje('Marca puntos nuevos desde el extremo final del eje.');}}>Prolongar desde el final</button></>}
+              <button disabled={vertices.length<2} onClick={guardarEje}>Guardar eje</button><button onClick={cancelarDibujo}>Cancelar</button>
+            </div>}
+          </section>}
+          <hr/>
           <h4>
-            2. Cuadras ({proyecto.cuadras.length})
+            Cuadras ({proyecto.cuadras.length})
           </h4>
 
           <button
@@ -4498,8 +4807,8 @@ function App() {
                 marginTop: 8
               }}
           >
-            {proyecto.cuadras.map(
-                (c, i) => (
+            {[...proyecto.cuadras].sort((a,b)=>referenciaCuadra(a).localeCompare(referenciaCuadra(b),'es',{numeric:true})).map(
+                (c) => (
                     <button
                         key={c.id}
                         disabled={modo !== 'ninguno'}
@@ -4514,7 +4823,7 @@ function App() {
                                   : '#F3F4F6'
                         }}
                     >
-                      Cuadra {i + 1}
+                      {referenciaCuadra(c)}{referencias.get(c.id)?.fuera?' ⚠':''}
                       {' · '}
                       {c.puestos.length} puestos
                       {' '}
@@ -4540,7 +4849,7 @@ function App() {
                 <hr />
 
                 <h4>
-                  3. Configuración de {cuadraActual.id}
+                  3. Configuración de {referenciaCuadra(cuadraActual)}
                 </h4>
 
                 <button disabled={modo !== 'ninguno' || formularioAbierto}
@@ -4548,6 +4857,13 @@ function App() {
                   Eliminar cuadra completa
                 </button>
 
+                <label>Eje de la cuadra</label>
+                <select style={inputStyle} value={cuadraActual.ejeId ?? EJE_INICIAL} onChange={e=>cambiarDatosCuadra(cuadraActual.id,{ejeId:e.target.value})}>
+                  {ejes.map(e=><option key={e.id} value={e.id}>{e.codigo} — {e.nombre || 'Sin nombre'}</option>)}
+                </select>
+                {referencias.get(cuadraActual.id)?.fuera && <p className="nota">⚠ Centro de la cuadra más allá de los extremos del eje. Conserva su asociación; amplía el trazado si es necesario.</p>}
+                <button onClick={()=>{const c=cuadraActual; const calle=window.prompt('Calle de la cuadra',c.calle??ejes.find(e=>e.id===(c.ejeId??EJE_INICIAL))?.nombre??''); if(calle===null)return; const entreInicio=window.prompt('Entre calle inicial',c.entreInicio??'');if(entreInicio===null)return;const entreFin=window.prompt('Y calle final',c.entreFin??'');if(entreFin===null)return;cambiarDatosCuadra(c.id,{calle:calle.trim(),entreInicio:entreInicio.trim(),entreFin:entreFin.trim()});}}>Editar calle y entrecalles</button>
+                {!!(cuadraActual.calle||cuadraActual.entreInicio||cuadraActual.entreFin) && <p className="nota">{cuadraActual.calle} · {cuadraActual.entreInicio} / {cuadraActual.entreFin}</p>}
                 <label>
                   Perimetrales:
                   {' '}
@@ -4617,8 +4933,8 @@ function App() {
                 </button>
 
                 <p className="nota">
-                  Los círculos de colores ajustan
-                  las banquetas.
+                  Los círculos verdes y naranjas ajustan las banquetas;
+                  los dos azules pequeños ajustan la longitud de las filas centrales.
                 </p>
 
                 <h4>4. Filas centrales</h4>
@@ -4956,7 +5272,7 @@ function App() {
         </aside>
 
         {/* MENÚ CONTEXTUAL DEL EDITOR */}
-        {menuContextual && ((menuContextual.perimetro && modo === 'editar-perimetro') || !!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
+        {menuContextual && ((menuContextual.verticeEje && modo==='editar-eje') || (!!menuContextual.ejeId && modo==='ninguno') || (menuContextual.perimetro && modo === 'editar-perimetro') || !!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
             <div
                 ref={menuRef}
                 className="menu-contextual-editor"
@@ -4984,7 +5300,18 @@ function App() {
                   outline: 'none'
                 }}
             >
-              {menuContextual.perimetro ? (<>
+              {menuContextual.verticeEje ? (<>
+                {menuContextual.vertice!==undefined && <button style={estiloOpcionMenu} disabled={vertices.length<=2} onClick={()=>operarVerticeEje(menuContextual,'quitar')}>Eliminar vértice</button>}
+                {menuContextual.insercion && <button style={estiloOpcionMenu} onClick={()=>operarVerticeEje(menuContextual,'insertar')}>Insertar vértice</button>}
+              </>) : menuContextual.ejeId ? (()=>{
+                const eje=ejes.find(e=>e.id===menuContextual.ejeId); if(!eje)return null;
+                return <><div style={{padding:'5px 8px',fontWeight:600}}>Eje {eje.codigo} · {eje.nombre || 'Sin nombre'}</div>
+                  <button style={estiloOpcionMenu} onClick={()=>{const n=window.prompt('Nombre del eje',eje.nombre);if(n!==null)editarEje(eje.id,e=>({...e,nombre:n.trim()}));}}>Editar nombre</button>
+                  <button style={estiloOpcionMenu} onClick={()=>iniciarEje(eje.id)}>{eje.vertices.length>=2?'Editar trazado':'Trazar eje'}</button>
+                  <button style={estiloOpcionMenu} disabled={eje.vertices.length<2} onClick={()=>editarEje(eje.id,e=>({...e,vertices:[...e.vertices].reverse()}))}>Invertir sentido</button>
+                  <button style={{...estiloOpcionMenu,color:'#B42318'}} disabled={ejes.length<=1||proyecto.cuadras.some(c=>(c.ejeId??EJE_INICIAL)===eje.id)} onClick={()=>eliminarEje(eje.id)}>Eliminar eje vacío</button>
+                </>;
+              })() : menuContextual.perimetro ? (<>
                 <div style={{ padding: '5px 8px', fontWeight: 600, color: '#475569' }}>
                   {menuContextual.vertice !== undefined ? `Vértice ${menuContextual.vertice + 1} del perímetro` : 'Borde del perímetro'}
                 </div>
@@ -5031,7 +5358,7 @@ function App() {
                         ? `${seleccionados.length} puestos seleccionados`
                         : `Puesto ${menuContextual.puestoId}`)
                     : (menuContextual.carriles.join(' / ') || 'Cuadra')}
-                {' · '}{cuadraActual.id}
+                {' · '}{referenciaCuadra(cuadraActual)}
               </div>
               {menuContextual.vertice !== undefined ? (
                   <>
@@ -5090,6 +5417,11 @@ function App() {
                   </div>
               ))}
               <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
+              <label style={{display:'block',padding:'4px 8px',color:'#475569'}}>Cambiar cuadra de eje</label>
+              <select style={{width:'100%',padding:5,boxSizing:'border-box'}} value={cuadraActual.ejeId ?? EJE_INICIAL}
+                  onChange={e=>{cambiarDatosCuadra(cuadraActual.id,{ejeId:e.target.value});setMenuContextual(null);}}>
+                {ejes.map(e=><option key={e.id} value={e.id}>{e.codigo} — {e.nombre || 'Sin nombre'}</option>)}
+              </select>
               <button style={estiloOpcionMenu}
                   onClick={() => comenzarPuestoIrregular(menuContextual.cuadraId)}>
                 Dibujar puesto irregular
