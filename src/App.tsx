@@ -19,7 +19,8 @@ type Linea = [Coordenada, Coordenada];
 type Guias = { a: Linea; b: Linea };
 type Tramo = { inicio: Coordenada; fin: Coordenada };
 type TipoCalle = 'local' | 'secundaria' | 'principal';
-type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra' | 'irregular';
+type ModoDibujo = 'ninguno' | 'perimetro' | 'cuadra' | 'irregular' | 'editar-perimetro';
+type EstadoTianguis = 'borrador' | 'publicado';
 type ModoCentral = 'doble' | 'sencilla' | 'ninguna';
 
 type CarrilBase =
@@ -65,6 +66,7 @@ type Tianguis = {
   id: string;
   nombre: string;
   descripcion: string;
+  estado: EstadoTianguis;
   dias: string[];
   apertura: string;
   cierre: string;
@@ -96,6 +98,12 @@ function activarDistribucion(p: Proyecto, id: string | null): Proyecto {
     anchoVisual: activa?.anchoVisual ?? 1.75,
     otrosTianguis: todas.filter(d => d.tianguis.id !== activa?.tianguis.id)
   };
+}
+
+function actualizarEstadoTianguis(p: Proyecto, id: string, estado: EstadoTianguis): Proyecto {
+  if (p.tianguis?.id === id) return { ...p, tianguis: { ...p.tianguis, estado } };
+  return { ...p, otrosTianguis: (p.otrosTianguis ?? []).map(d => d.tianguis.id === id
+      ? { ...d, tianguis: { ...d.tianguis, estado } } : d) };
 }
 
 function coincideDia(t: Tianguis, dia: FiltroDia) {
@@ -144,6 +152,7 @@ type MenuContextual = {
   vertice?: number;
   insercion?: { lado: number; punto: Coordenada };
   tianguisIds?: string[];
+  perimetro?: true;
 };
 
 const ALMACEN_ANTERIOR = 'marchantitos-editor-v2';
@@ -215,7 +224,7 @@ const ANCHOS_Z17: Record<string, number> = {
 function normalizarDistribucion(dato: Distribucion): Distribucion {
   if (!dato || !Array.isArray(dato.cuadras)) throw new Error('Formato inválido');
   return {
-      tianguis: dato.tianguis ?? null,
+      tianguis: dato.tianguis ? { ...dato.tianguis, estado: dato.tianguis.estado === 'publicado' ? 'publicado' : 'borrador' } : null,
       anchoVisual: typeof dato.anchoVisual === 'number' && Number.isFinite(dato.anchoVisual)
           ? Math.max(1, Math.min(3, dato.anchoVisual)) : 1.75,
 
@@ -1700,6 +1709,14 @@ function App() {
 
     // El punto de MapLibre usa coordenadas relativas al contenedor del mapa.
     function menuEnPunto(x: number, y: number, clientX: number, clientY: number) {
+      if (modoRef.current === 'editar-perimetro') {
+        const borde = buscarBordeIrregular(verticesRef.current, { x, y }, v => mapa.project(v));
+        if (!borde) return false;
+        const p = mapa.unproject([borde.x, borde.y]);
+        setMenuContextual({ x: clientX, y: clientY, cuadraId: '', puestoId: null, carriles: [],
+          perimetro: true, insercion: { lado: borde.lado, punto: [p.lng, p.lat] } });
+        return true;
+      }
       if (modoRef.current !== 'ninguno' || arrastreRef.current || arrastreIrregularRef.current?.destino ||
           !mapa.getLayer('puestos-relleno') || !mapa.getLayer('carriles-hitbox') ||
           !mapa.getLayer('cuadras-hitbox')) {
@@ -1753,8 +1770,8 @@ function App() {
       }
       // Los puestos y cuadras activos tienen prioridad. Fuera de ellos,
       // reunir todos los tianguis visibles bajo el punto (incluidos coincidentes).
-      const capasTianguis = ['mancha-relleno', 'mancha-contorno',
-        'referencia-mancha-relleno', 'referencia-mancha-borde', 'referencia-centros-puntos']
+      const capasTianguis = ['mancha-relleno', 'mancha-contorno', 'mancha-contorno-borrador',
+        'referencia-mancha-relleno', 'referencia-mancha-borde', 'referencia-mancha-borde-borrador', 'referencia-centros-puntos']
           .filter(id => mapa.getLayer(id));
       if (!capasTianguis.length) return false;
       const mercados = mapa.queryRenderedFeatures([x, y], { layers: capasTianguis });
@@ -1892,9 +1909,28 @@ function App() {
 
       // Capas de referencia separadas: no participan en la edición geométrica.
       // Su menú contextual solo ofrece acciones sobre el tianguis como entidad.
+      // Tramas transparentes de 8 px: misma tonalidad que el contorno.
+      function agregarTrama(id: string, rgb: [number, number, number]) {
+        const data = new Uint8Array(8 * 8 * 4);
+        for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+          const i = (y * 8 + x) * 4;
+          data[i] = rgb[0]; data[i + 1] = rgb[1]; data[i + 2] = rgb[2];
+          data[i + 3] = y === 0 ? 125 : 0;
+        }
+        mapa.addImage(id, { width: 8, height: 8, data });
+      }
+      agregarTrama('trama-borrador-verde', [22, 135, 107]);
+      agregarTrama('trama-borrador-gris', [100, 116, 139]);
       mapa.addLayer({ id: 'referencia-mancha-relleno', type: 'fill', source: 'referencia-mancha',
         paint: { 'fill-color': '#64748B', 'fill-opacity': 0.13 } });
+      mapa.addLayer({ id: 'referencia-mancha-trama', type: 'fill', source: 'referencia-mancha',
+        filter: ['==', ['get', 'estado'], 'borrador'],
+        paint: { 'fill-pattern': 'trama-borrador-gris', 'fill-opacity': 0.7 } });
       mapa.addLayer({ id: 'referencia-mancha-borde', type: 'line', source: 'referencia-mancha',
+        filter: ['==', ['get', 'estado'], 'publicado'],
+        paint: { 'line-color': '#64748B', 'line-width': 2, 'line-opacity': 0.8 } });
+      mapa.addLayer({ id: 'referencia-mancha-borde-borrador', type: 'line', source: 'referencia-mancha',
+        filter: ['==', ['get', 'estado'], 'borrador'],
         paint: { 'line-color': '#64748B', 'line-width': 2, 'line-dasharray': [3, 2], 'line-opacity': 0.8 } });
       mapa.addLayer({ id: 'referencia-puestos-relleno', type: 'fill', source: 'referencia-puestos',
         paint: { 'fill-color': '#64748B', 'fill-opacity': 0.16 } });
@@ -1923,10 +1959,19 @@ function App() {
         }
       });
 
+      mapa.addLayer({ id: 'mancha-trama-borrador', type: 'fill', source: 'mancha',
+        filter: ['==', ['get', 'estado'], 'borrador'],
+        paint: { 'fill-pattern': 'trama-borrador-verde', 'fill-opacity': [
+          'interpolate', ['linear'], ['zoom'], 12, 0, 14, 0.75, 19, 0.38, 22, 0.3] } });
+      mapa.addLayer({ id: 'mancha-contorno-borrador', type: 'line', source: 'mancha',
+        filter: ['==', ['get', 'estado'], 'borrador'],
+        paint: { 'line-color': '#16876B', 'line-width': 2.5, 'line-dasharray': [3, 2],
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0, 14, 0.75, 19, 0.85, 22, 0.9] } });
       mapa.addLayer({
         id: 'mancha-contorno',
         type: 'line',
         source: 'mancha',
+        filter: ['==', ['get', 'estado'], 'publicado'],
 
         paint: {
           'line-color': '#16876B',
@@ -2627,6 +2672,10 @@ function App() {
         e.lngLat.lat
       ];
 
+      if (modoRef.current === 'editar-perimetro') {
+        menuEnPunto(e.point.x, e.point.y, e.originalEvent.clientX, e.originalEvent.clientY);
+        return;
+      }
       if (modoRef.current === 'perimetro' || modoRef.current === 'irregular') {
         const nuevos = [
           ...verticesRef.current,
@@ -2645,6 +2694,7 @@ function App() {
       }
 
       else if (modoRef.current === 'cuadra') {
+        if (!proyectoRef.current.tianguis) return;
         if (!primerPuntoRef.current) {
           primerPuntoRef.current = p;
 
@@ -2833,16 +2883,14 @@ function App() {
     // MANCHA
     // ---------------------------------------
 
-    const v =
-        perimetroPendiente ??
-        proyecto.tianguis?.vertices;
+    const v = modo === 'editar-perimetro' ? vertices : (perimetroPendiente ?? proyecto.tianguis?.vertices);
 
     poner(
         'mancha',
 
         v && v.length >= 3
             ? turf.featureCollection([
-              turf.feature(poligono(v).geometry, { tianguisId: perimetroPendiente ? '' : proyecto.tianguis?.id ?? '' })
+              turf.feature(poligono(v).geometry, { tianguisId: perimetroPendiente ? '' : proyecto.tianguis?.id ?? '', estado: perimetroPendiente ? 'borrador' : proyecto.tianguis?.estado ?? 'borrador' })
             ])
             : turf.featureCollection([])
     );
@@ -2854,7 +2902,7 @@ function App() {
         .filter(d => coincideDia(d.tianguis, filtroDia)) : [];
     poner('referencia-mancha', turf.featureCollection(referencias
         .filter(d => d.tianguis.vertices.length >= 3)
-        .map(d => turf.feature(poligono(d.tianguis.vertices).geometry, { tianguisId: d.tianguis.id }))));
+        .map(d => turf.feature(poligono(d.tianguis.vertices).geometry, { tianguisId: d.tianguis.id, estado: d.tianguis.estado }))));
     poner('referencia-centros', turf.featureCollection(referencias
         .filter(d => d.tianguis.vertices.length >= 3)
         .map(d => turf.feature(turf.pointOnFeature(poligono(d.tianguis.vertices)).geometry,
@@ -2872,7 +2920,7 @@ function App() {
     poner(
         'borrador',
 
-        vertices.length >= 2
+        modo !== 'editar-perimetro' && vertices.length >= 2
             ? turf.featureCollection([
               turf.lineString(modo === 'irregular' && vertices.length >= 3
                     ? [...vertices, vertices[0]] : vertices)
@@ -2883,9 +2931,7 @@ function App() {
     poner(
         'borrador-puntos',
         turf.featureCollection(
-            vertices.map(
-                p => turf.point(p)
-            )
+            (modo === 'editar-perimetro' ? [] : vertices).map(p => turf.point(p))
         )
     );
 
@@ -3173,8 +3219,7 @@ function App() {
               document.createElement('p');
 
           datos.textContent =
-              `${t.dias.join(', ')} · ` +
-              `${t.apertura}–${t.cierre}`;
+              `${t.dias.join(', ')} · ${t.apertura}–${t.cierre} · ${t.estado === 'publicado' ? 'Publicado' : 'Borrador'}`;
 
           contenido.append(
               titulo,
@@ -3212,7 +3257,7 @@ function App() {
   function agregarPuesto(id: string, carril: CarrilBase, punto?: number) {
     const base = proyectoRef.current;
     const c = base.cuadras.find(x => x.id === id);
-    if (!c || !carrilesDe(c).includes(carril)) return;
+    if (!base.tianguis || modoRef.current !== 'ninguno' || !c || !carrilesDe(c).includes(carril)) return;
     const ancho = anchoRef.current;
     const g = obtenerGuias(c, ancho);
     let opciones: ReturnType<typeof opcionesCarril>;
@@ -3870,7 +3915,7 @@ function App() {
   // ------------------------------------------------
 
   function comenzarPuestoIrregular(id: string) {
-    if (!listo || modoRef.current !== 'ninguno' || formularioAbierto ||
+    if (!listo || !proyectoRef.current.tianguis || modoRef.current !== 'ninguno' || formularioAbierto ||
         !proyectoRef.current.cuadras.some(c => c.id === id)) return;
     setMenuContextual(null);
     setCuadraId(id);
@@ -3915,6 +3960,118 @@ function App() {
     mapaRef.current?.getCanvas().style.setProperty('cursor', '');
     setMensaje(`Puesto irregular ${nuevo.id} creado. Arrastra sus vértices para ajustar su forma.`);
   }
+
+  function cambiarEstadoTianguis(id: string, estado: EstadoTianguis) {
+    if (!puedeCambiarActivo()) return;
+    const t = distribuciones(proyectoRef.current).find(d => d.tianguis.id === id)?.tianguis;
+    if (!t || t.estado === estado) return;
+    setMenuContextual(null);
+    if (cambiarProyecto(p => actualizarEstadoTianguis(p, id, estado), false)) {
+      setMensaje(`«${t.nombre}»: ${estado === 'publicado' ? 'Publicado' : 'Borrador'}. Puedes deshacer el cambio.`);
+    }
+  }
+
+  function comenzarEdicionPerimetro(id: string) {
+    if (!puedeCambiarActivo()) return;
+    const t = distribuciones(proyectoRef.current).find(d => d.tianguis.id === id)?.tianguis;
+    if (!t || t.vertices.length < 3) return;
+    if (proyectoRef.current.tianguis?.id !== id) elegirTianguis(id);
+    cerrarSelectorTianguis();
+    setMenuContextual(null);
+    setSeleccionados([]);
+    setPerimetroPendiente(null);
+    const copia = t.vertices.map((v): Coordenada => [...v]);
+    verticesRef.current = copia;
+    setVertices(copia);
+    modoRef.current = 'editar-perimetro';
+    setModo('editar-perimetro');
+    setMensaje('Arrastra los nodos. Clic derecho sobre un borde para insertar o sobre un nodo para eliminar. Guarda al terminar.');
+  }
+
+  function cambiarVerticesPerimetro(nuevos: Coordenada[]) {
+    if (modoRef.current !== 'editar-perimetro') return false;
+    const error = validarVerticesIrregulares(nuevos);
+    if (error) {
+      setMensaje(`Perímetro inválido: ${error.replace('Cerrar puesto', 'Guardar perímetro').replace('del puesto', 'del perímetro')}`);
+      return false;
+    }
+    verticesRef.current = nuevos;
+    setVertices(nuevos);
+    return true;
+  }
+
+  function operarVerticePerimetro(menu: MenuContextual, accion: 'insertar' | 'quitar') {
+    setMenuContextual(null);
+    if (modoRef.current !== 'editar-perimetro') return;
+    const v = verticesRef.current;
+    const nuevos = accion === 'quitar' && menu.vertice !== undefined
+        ? quitarVerticeIrregular(v, menu.vertice)
+        : accion === 'insertar' && menu.insercion
+            ? insertarVerticeIrregular(v, menu.insercion.lado, menu.insercion.punto) : null;
+    if (!nuevos) { setMensaje('El perímetro debe conservar al menos tres vértices.'); return; }
+    if (cambiarVerticesPerimetro(nuevos)) setMensaje(accion === 'insertar' ? 'Vértice agregado.' : 'Vértice eliminado.');
+  }
+
+  function guardarEdicionPerimetro() {
+    if (modoRef.current !== 'editar-perimetro' || !proyectoRef.current.tianguis) return;
+    const v = verticesRef.current;
+    if (!cambiarVerticesPerimetro(v)) return;
+    cambiarProyecto(p => p.tianguis ? { ...p, tianguis: { ...p.tianguis, vertices: v } } : p, false);
+    setMenuContextual(null);
+    verticesRef.current = [];
+    setVertices([]);
+    modoRef.current = 'ninguno';
+    setModo('ninguno');
+    setMensaje('Perímetro guardado. Los puestos y cuadras conservan su ubicación y asociación.');
+  }
+
+  useEffect(() => {
+    const m = mapaRef.current;
+    if (!listo || !m || modo !== 'editar-perimetro') return;
+    const nodos = vertices.map((v, i) => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'nodo-perimetro';
+      el.title = `Vértice ${i + 1}: arrastrar o abrir opciones`;
+      el.setAttribute('aria-label', el.title);
+      const marker = new Marker({ element: el, draggable: true, anchor: 'center' }).setLngLat(v).addTo(m);
+      const previsualizar = (puntos: Coordenada[]) => {
+        const t = proyectoRef.current.tianguis;
+        const src = m.getSource('mancha') as GeoJSONSource | undefined;
+        if (t && src && puntos.length >= 3) void src.setData(turf.featureCollection([
+          turf.feature(poligono(puntos).geometry, { tianguisId: t.id, estado: t.estado })
+        ]));
+      };
+      const proponer = () => {
+        const p = marker.getLngLat();
+        return verticesRef.current.map((a, j): Coordenada => j === i ? [p.lng, p.lat] : a);
+      };
+      marker.on('drag', () => {
+        if (modoRef.current === 'editar-perimetro') previsualizar(proponer());
+      });
+      marker.on('dragend', () => {
+        if (modoRef.current !== 'editar-perimetro') return;
+        if (!cambiarVerticesPerimetro(proponer())) {
+          marker.setLngLat(verticesRef.current[i]);
+          previsualizar(verticesRef.current);
+        }
+      });
+      el.addEventListener('contextmenu', e => {
+        e.preventDefault(); e.stopPropagation();
+        setMenuContextual({ x: e.clientX, y: e.clientY, cuadraId: '', puestoId: null,
+          carriles: [], perimetro: true, vertice: i });
+      });
+      // Acceso táctil y por teclado sin depender del botón derecho.
+      el.addEventListener('click', e => {
+        e.stopPropagation();
+        const rect = el.getBoundingClientRect();
+        setMenuContextual({ x: rect.right, y: rect.bottom, cuadraId: '', puestoId: null,
+          carriles: [], perimetro: true, vertice: i });
+      });
+      return marker;
+    });
+    return () => nodos.forEach(n => n.remove());
+  }, [listo, modo, vertices]);
 
   function comenzarPerimetro() {
     if (!puedeCambiarActivo()) return;
@@ -4010,7 +4167,8 @@ function App() {
     const t: Tianguis = {
       id: esNuevo ? `T${numeroTianguisRef.current + 1}` : actual.tianguis!.id,
       nombre, descripcion: form.descripcion, dias: [...form.dias],
-      apertura: form.apertura, cierre: form.cierre, vertices: v
+      apertura: form.apertura, cierre: form.cierre, vertices: v,
+      estado: esNuevo ? 'borrador' : actual.tianguis!.estado
     };
     const aplicado = cambiarProyecto(p => esNuevo ? incorporarDistribucion(p, t) : { ...p, tianguis: t }, false);
     // Guardar los mismos datos al editar es una operación válida sin cambio.
@@ -4047,7 +4205,7 @@ function App() {
   // ------------------------------------------------
 
   function comenzarCuadra() {
-    if (!proyecto.tianguis) return;
+    if (!proyectoRef.current.tianguis || !puedeCambiarActivo()) return;
 
     primerPuntoRef.current = null;
 
@@ -4069,6 +4227,7 @@ function App() {
   }
 
   function cancelarDibujo() {
+    setMenuContextual(null);
     setCreandoTianguis(false);
     cuadraIrregularRef.current = null;
     modoRef.current = 'ninguno';
@@ -4125,7 +4284,7 @@ function App() {
   const estiloOpcionMenu = {
     display: 'block',
     width: '100%',
-    padding: '9px',
+    padding: '6px 8px',
     margin: 0,
     border: 0,
     borderRadius: 4,
@@ -4138,8 +4297,9 @@ function App() {
 
   const inputStyle = {
     width: '100%',
-    padding: 8,
-    marginTop: 5
+    padding: 5,
+    marginTop: 4,
+    boxSizing: 'border-box' as const
   };
 
   return (
@@ -4198,7 +4358,7 @@ function App() {
                     e.preventDefault();
                     abrirMenuTianguis([proyecto.tianguis.id], e.clientX, e.clientY);
                   }}
-                  style={{ flex: 1, minWidth: 0, width: 'auto', margin: 0, padding: '8px 10px',
+                  style={{ flex: 1, minWidth: 0, width: 'auto', margin: 0, padding: '5px 8px',
                     display: 'flex', alignItems: 'center', gap: 8, textAlign: 'left',
                     background: '#fff', color: '#222', border: '1px solid #9CA3AF', borderRadius: 6 }}>
                 <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -4248,7 +4408,7 @@ function App() {
                           background: activo ? '#DCEAFE' : 'transparent' }}>
                       <span style={{ display: 'block' }}>{activo ? '✓ ' : ''}{t.nombre}</span>
                       <span style={{ display: 'block', fontSize: 11, color: '#475569', marginTop: 2 }}>
-                        {t.dias.join(', ')} · {t.id}
+                        {t.dias.join(', ')} · {t.id} · {t.estado === 'publicado' ? 'Publicado' : 'Borrador'}
                       </span>
                     </button>
                     <button type="button" disabled={bloquearCambio} aria-label={`Opciones de ${t.nombre}`} title="Opciones del tianguis"
@@ -4260,6 +4420,16 @@ function App() {
               </div>
             </div>}
           </div>
+          {proyecto.tianguis && <div className="estado-tianguis">
+            <label htmlFor="estado-tianguis">Estado</label>
+            <select id="estado-tianguis" value={proyecto.tianguis.estado} disabled={bloquearCambio}
+                onChange={e => cambiarEstadoTianguis(proyecto.tianguis!.id, e.target.value as EstadoTianguis)}>
+              <option value="borrador">Borrador</option>
+              <option value="publicado">Publicado</option>
+            </select>
+          </div>}
+          {proyecto.tianguis && modo === 'ninguno' && <button disabled={bloquearCambio}
+              onClick={() => comenzarEdicionPerimetro(proyecto.tianguis!.id)}>Editar perímetro</button>}
           <label className="opcion-check">
             <input type="checkbox" checked={mostrarOtros} onChange={e => setMostrarOtros(e.target.checked)} />
             Mostrar otros tianguis como referencia
@@ -4268,9 +4438,16 @@ function App() {
               onClick={() => { setMostrarOtros(true); encuadrarTianguis(visibles.map(d => d.tianguis)); }}>
             Ver tianguis del filtro en el mapa
           </button>
-          <p className="nota">Verde: tianguis activo. Gris: otros tianguis, solo lectura.</p>
+          <p className="nota">Verde: activo · Gris: referencia<br/>Borrador: trama y borde discontinuo · Publicado: borde continuo.</p>
           <button disabled={bloquearCambio} onClick={comenzarPerimetro}>+ Crear nuevo tianguis</button>
           {!visibles.length && <p className="nota">No hay tianguis para este día.</p>}
+
+          {modo === 'editar-perimetro' && <div className="edicion-perimetro">
+            <h4>Editar perímetro · {vertices.length} vértices</h4>
+            <p className="nota">Arrastra los nodos. Pulsa un borde para insertar un vértice o un nodo para eliminarlo.</p>
+            <button onClick={guardarEdicionPerimetro}>Guardar perímetro</button>
+            <button onClick={cancelarDibujo}>Cancelar edición</button>
+          </div>}
 
           {modo === 'perimetro' && (
               <>
@@ -4370,35 +4547,6 @@ function App() {
                     style={{ color: '#B42318' }} onClick={() => eliminarCuadra(cuadraActual.id)}>
                   Eliminar cuadra completa
                 </button>
-
-                <label>Tipo de calle</label>
-
-                <select
-                    style={inputStyle}
-                    value={cuadraActual.tipoCalle}
-                    onChange={e =>
-                        actualizarCuadra(
-                            cuadraActual.id,
-                            c => ({
-                              ...c,
-                              tipoCalle:
-                                  e.target.value as TipoCalle,
-                              guiasManuales: null
-                            })
-                        )
-                    }
-                >
-                  {Object.entries(TIPOS).map(
-                      ([id, t]) => (
-                          <option
-                              key={id}
-                              value={id}
-                          >
-                            {t.nombre}
-                          </option>
-                      )
-                  )}
-                </select>
 
                 <label>
                   Perimetrales:
@@ -4786,7 +4934,7 @@ function App() {
               max="3"
               step="0.25"
               value={anchoCalle}
-              disabled={!zoomProporcional || modo === 'irregular'}
+              disabled={!zoomProporcional || modo !== 'ninguno' || !proyecto.tianguis || formularioAbierto}
               onPointerDown={() => comenzarGrupo('slider')}
               onChange={e => {
                 const ancho = Number(e.target.value);
@@ -4808,9 +4956,10 @@ function App() {
         </aside>
 
         {/* MENÚ CONTEXTUAL DEL EDITOR */}
-        {menuContextual && (!!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
+        {menuContextual && ((menuContextual.perimetro && modo === 'editar-perimetro') || !!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
             <div
                 ref={menuRef}
+                className="menu-contextual-editor"
                 tabIndex={-1}
                 role="group"
                 aria-label="Opciones de edición del mapa"
@@ -4835,7 +4984,17 @@ function App() {
                   outline: 'none'
                 }}
             >
-              {menuContextual.tianguisIds ? (
+              {menuContextual.perimetro ? (<>
+                <div style={{ padding: '5px 8px', fontWeight: 600, color: '#475569' }}>
+                  {menuContextual.vertice !== undefined ? `Vértice ${menuContextual.vertice + 1} del perímetro` : 'Borde del perímetro'}
+                </div>
+                {menuContextual.vertice !== undefined && <button style={{ ...estiloOpcionMenu, color: '#B42318' }}
+                    disabled={vertices.length <= 3} onClick={() => operarVerticePerimetro(menuContextual, 'quitar')}>
+                  Eliminar vértice{vertices.length <= 3 ? ' (mínimo 3)' : ''}
+                </button>}
+                {menuContextual.insercion && <button style={estiloOpcionMenu}
+                    onClick={() => operarVerticePerimetro(menuContextual, 'insertar')}>Insertar vértice en este borde</button>}
+              </>) : menuContextual.tianguisIds ? (
                 <>
                   {menuContextual.tianguisIds.length > 1 && <div style={{ padding: '7px 9px', color: '#475569', fontWeight: 600 }}>Tianguis coincidentes</div>}
                   {menuContextual.tianguisIds.map(id => {
@@ -4844,10 +5003,16 @@ function App() {
                     const activo = proyecto.tianguis?.id === id;
                     return <div key={id} style={{ borderBottom: '1px solid #E5E7EB', paddingBottom: 4 }}>
                       <div style={{ padding: '7px 9px', fontWeight: 600, color: '#475569' }}>{t.nombre}{activo ? ' · Activo' : ''}</div>
-                      <div style={{ padding: '0 9px 5px', fontSize: 12, color: '#64748B' }}>{t.dias.join(', ')} · {t.apertura}–{t.cierre}</div>
+                      <div style={{ padding: '0 9px 5px', fontSize: 12, color: '#64748B' }}>{t.dias.join(', ')} · {t.apertura}–{t.cierre} · {t.estado === 'publicado' ? 'Publicado' : 'Borrador'}</div>
                       {!activo && <button style={estiloOpcionMenu} disabled={bloquearCambio}
                           onClick={() => { setMenuContextual(null); elegirTianguis(id); }}>Seleccionar como tianguis activo</button>}
                       <button style={estiloOpcionMenu} disabled={bloquearCambio} onClick={() => editarDatos(id)}>Editar datos del tianguis</button>
+                      <button style={estiloOpcionMenu} disabled={bloquearCambio} onClick={() => comenzarEdicionPerimetro(id)}>Editar perímetro</button>
+                      <div style={{ padding: '5px 8px 2px', color: '#64748B', fontSize: 11 }}>Estado del tianguis</div>
+                      {(['borrador', 'publicado'] as const).map(estado => <button key={estado} style={estiloOpcionMenu}
+                          disabled={bloquearCambio || t.estado === estado} onClick={() => cambiarEstadoTianguis(id, estado)}>
+                        {t.estado === estado ? '✓ ' : ''}{estado === 'publicado' ? 'Publicado' : 'Borrador'}
+                      </button>)}
                       <button style={estiloOpcionMenu} disabled={bloquearCambio} onClick={() => {
                         setMenuContextual(null);
                         if (!activo) setMostrarOtros(true);

@@ -1,4 +1,3 @@
-
 .app {
   position: fixed;
   inset: 0;
@@ -16,69 +15,143 @@
 
 .panel-laboratorio {
   position: absolute;
-  top: 20px;
-  left: 20px;
+  top: 14px;
+  left: 14px;
   z-index: 10;
-
-  width: 310px;
-  max-width: calc(100vw - 40px);
-  max-height: calc(100% - 40px);
+  box-sizing: border-box;
+  width: 326px;
+  max-width: calc(100vw - 28px);
+  max-height: calc(100% - 28px);
   overflow-y: auto;
-
-  padding: 20px;
-  background: #ffffff;
-  color: #222222;
-  border-radius: 12px;
-  box-shadow: 0 3px 15px #0003;
+  overscroll-behavior: contain;
+  padding: 14px;
+  background: #fff;
+  color: #222;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  box-shadow: 0 3px 14px #0002;
   font-family: Arial, sans-serif;
   font-size: 14px;
+  scrollbar-width: thin;
 }
 
-.panel-laboratorio h2 {
-  margin: 0 0 8px;
+.panel-laboratorio h2 { margin: 0 0 4px; }
+.panel-laboratorio h4 { margin: 11px 0 6px; }
+.panel-laboratorio p { margin: 5px 0; }
+.panel-laboratorio hr {
+  border: 0;
+  border-top: 1px solid #e5e7eb;
+  margin: 11px 0;
 }
-
-.panel-laboratorio h4 {
-  margin: 12px 0;
-}
-
 .panel-laboratorio label {
   display: block;
-  margin-top: 12px;
+  margin-top: 8px;
 }
-
 .panel-laboratorio input[type="range"] {
   display: block;
   width: 100%;
-  margin: 8px 0 12px;
+  margin: 5px 0 8px;
+  accent-color: #287f68;
 }
-
 .panel-laboratorio .opcion-check {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  line-height: 1.35;
 }
-
+.panel-laboratorio input[type="checkbox"],
+.panel-laboratorio input[type="radio"] {
+  margin: 0;
+  accent-color: #287f68;
+  flex-shrink: 0;
+}
+.panel-laboratorio button,
+.panel-laboratorio select,
+.panel-laboratorio input[type="search"] {
+  font-family: inherit;
+  font-size: inherit;
+  box-sizing: border-box;
+  color: #222;
+  border: 1px solid #d1d5db;
+  border-radius: 5px;
+  background: #f8fafc;
+  line-height: 1.3;
+}
 .panel-laboratorio button {
   display: block;
   width: 100%;
-  margin-top: 8px;
-  padding: 10px;
+  margin-top: 5px;
+  padding: 5px 8px;
+  min-height: 28px;
   cursor: pointer;
+  transition: border-color 120ms, background-color 120ms;
 }
-
+.panel-laboratorio button:hover:not(:disabled) {
+  border-color: #94a3b8;
+  background-color: #eef2f6;
+}
+.panel-laboratorio button:disabled,
+.panel-laboratorio select:disabled,
+.menu-contextual-editor button:disabled {
+  opacity: .48;
+  cursor: not-allowed;
+}
+.panel-laboratorio button:focus-visible,
+.panel-laboratorio select:focus-visible,
+.panel-laboratorio input:focus-visible,
+.menu-contextual-editor button:focus-visible,
+.nodo-perimetro:focus-visible {
+  outline: 2px solid #287f68;
+  outline-offset: 2px;
+}
+.panel-laboratorio select { padding: 5px 7px; min-height: 28px; }
+.panel-laboratorio input[type="search"] { padding: 5px 7px; background: #fff; }
 .panel-laboratorio .nota {
   font-size: 11px;
-  color: #666666;
-  line-height: 1.5;
+  color: #666;
+  line-height: 1.45;
 }
-
 .panel-laboratorio .mensaje {
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.45;
+  padding: 7px 8px;
+  background: #f1f5f4;
+  border-left: 2px solid #287f68;
+  border-radius: 3px;
 }
-
-.dato-zoom {
-  font-weight: bold;
-  font-size: 12px;
+.dato-zoom { font-weight: bold; font-size: 12px; }
+.estado-tianguis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 7px;
+}
+.estado-tianguis label { margin: 0; }
+.estado-tianguis select { max-width: 65%; }
+.edicion-perimetro {
+  margin-top: 8px;
+  padding: 7px 8px;
+  border: 1px solid #b5d6c9;
+  border-radius: 5px;
+  background: #f4faf7;
+}
+.edicion-perimetro h4 { margin: 0 0 5px; }
+.menu-contextual-editor button { font-family: Arial, sans-serif; }
+.menu-contextual-editor button:hover:not(:disabled) { background: #eef2f6 !important; }
+.nodo-perimetro {
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 3px solid #16876b;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 5px #0005;
+  cursor: grab;
+  touch-action: none;
+}
+.nodo-perimetro:active { cursor: grabbing; }
+@media (max-width: 600px) {
+  .panel-laboratorio { top: 8px; left: 8px; max-width: calc(100vw - 66px); max-height: calc(100% - 16px); padding: 11px; }
+  .panel-laboratorio button, .panel-laboratorio select { min-height: 34px; }
 }
