@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Map as MapLibreMap,
   Marker,
@@ -47,6 +47,15 @@ type Puesto = {
   partes?: Parte[];
   // Los puestos irregulares no dependen de las guías ni de los carriles.
   vertices?: Coordenada[];
+  categoriaId?: string; // Referencia opcional al catálogo global.
+  comercianteId?: string;
+  nombreComercial?: string;
+  descripcionComercial?: string;
+  aperturaParticular?: string;
+  cierreParticular?: string;
+  aceptaTarjeta?: boolean;
+  contactoComercial?: string;
+  activo?: boolean; // Ausente en datos antiguos: activo por defecto.
 };
 
 type EjeComercial = { id: string; codigo: string; nombre: string; vertices: Coordenada[] };
@@ -171,7 +180,13 @@ type MenuContextual = {
 };
 
 const ALMACEN_ANTERIOR = 'marchantitos-editor-v2';
-const ALMACEN = 'marchantitos-editor-v3';
+const ALMACEN_V3 = 'marchantitos-editor-v3';
+const ALMACEN_V4 = 'marchantitos-editor-v4';
+const ALMACEN = 'marchantitos-editor-v5';
+const ANCHO_PERIMETRAL_INICIAL = 2.3;
+const COLOR_SIN_CATEGORIA = '#b4bcc5';
+type ModoColorPuestos = 'categorias' | 'carriles';
+type ModuloAdmin = 'mapa' | 'categorias' | 'comerciantes';
 const MAX_HISTORIAL = 50;
 const TIEMPO_PULSACION = 600;
 const TOL_PULSACION = 10;
@@ -235,6 +250,34 @@ const ANCHOS_Z17: Record<string, number> = {
 // --------------------------------------------------
 // ALMACENAMIENTO LOCAL
 // --------------------------------------------------
+
+// Los UUID son identidad; las referencias espaciales son valores derivados.
+function nuevoUUID(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  // getRandomValues también está disponible al probar por HTTP en la red local.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const h = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+const ES_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function migrarIdentidadesPuestos(d: Distribucion): Distribucion {
+  return { ...d, cuadras: d.cuadras.map(c => {
+    // Las piezas de una fusión retienen identidad propia para recuperarlas al separar.
+    // La tabla local evita cambiar dos veces un mismo ID heredado dentro de la cuadra.
+    const ids = new Map<string, string>();
+    const identidad = (id: string) => {
+      if (ES_UUID.test(id)) return id;
+      let uuid = ids.get(id);
+      if (!uuid) { uuid = nuevoUUID(); ids.set(id, uuid); }
+      return uuid;
+    };
+    return { ...c, puestos: c.puestos.map(p => ({ ...p, id: identidad(p.id),
+      ...(p.partes ? { partes: p.partes.map(q => ({ ...q, id: identidad(q.id) })) } : {}) })) };
+  }) };
+}
 
 function normalizarDistribucion(dato: Distribucion): Distribucion {
   if (!dato || !Array.isArray(dato.cuadras)) throw new Error('Formato inválido');
@@ -301,14 +344,31 @@ function normalizarDistribucion(dato: Distribucion): Distribucion {
 
 }
 
+// Migración única, sin desplazar guías ni alterar el tramo central.
+function ampliarPerimetrales(d: Distribucion): Distribucion {
+  const ampliada = { ...d, cuadras: d.cuadras.map(c => ({ ...c,
+    anchoPerimetral: Math.round(c.anchoPerimetral * 1.15 * 1000) / 1000 })) };
+  const conflicto = conflictoIrregular(ampliada, d.anchoVisual ?? 1.75);
+  if (conflicto) {
+    console.warn('Se conservó el ancho anterior de', d.tianguis?.nombre, conflicto);
+    return d;
+  }
+  return ampliada;
+}
+
 function cargarProyecto(): Proyecto {
   try {
-    // No se elimina el almacenamiento v2: queda como respaldo de migración.
-    const raw = localStorage.getItem(ALMACEN) ?? localStorage.getItem(ALMACEN_ANTERIOR);
+    // No se elimina el almacenamiento v2 ni v3: quedan como respaldo de migración.
+    const actual = localStorage.getItem(ALMACEN);
+    const raw = actual ?? localStorage.getItem(ALMACEN_V4) ?? localStorage.getItem(ALMACEN_V3) ?? localStorage.getItem(ALMACEN_ANTERIOR);
     if (!raw) return { tianguis: null, cuadras: [], otrosTianguis: [] };
     const dato = JSON.parse(raw) as Proyecto;
-    const activa = normalizarDistribucion(dato);
-    const otros = (Array.isArray(dato.otrosTianguis) ? dato.otrosTianguis : []).map(normalizarDistribucion)
+    const preparar = (d: Distribucion) => {
+      const normalizada = migrarIdentidadesPuestos(normalizarDistribucion(d));
+      return actual === null ? ampliarPerimetrales(normalizada) : normalizada;
+    };
+    const activa = preparar(dato);
+    const otros = (Array.isArray(dato.otrosTianguis) ? dato.otrosTianguis : []).map(preparar)
         .filter((d): d is DistribucionTianguis => d.tianguis !== null);
     return { ...activa, otrosTianguis: otros };
 
@@ -696,6 +756,9 @@ function validarFusion(
     };
   }
 
+  if (elegidos.some(tieneDatosComerciales)) {
+    return { valido: false, razon: 'Retira los datos comerciales y activa los puestos antes de fusionarlos.', partes: [] };
+  }
   if (elegidos.some(p => p.carril === 'Irregular')) {
     return { valido: false, razon: 'Los puestos irregulares se editan mediante sus vértices y no se fusionan con puestos de carril.', partes: [] };
   }
@@ -919,7 +982,8 @@ function conflictoIrregular(proyecto: Proyecto, ancho: number): string | null {
             a.caja[3] <= b.caja[1] || b.caja[3] <= a.caja[1]) continue;
         const interseccion = turf.intersect(turf.featureCollection([a.figura, b.figura]));
         if (interseccion && turf.area(interseccion) > 0.001) {
-          return `El cambio solaparía los puestos ${a.p.id} y ${b.p.id}. Ajusta su posición.`;
+          const refs = referenciasPuestos(proyecto.tianguis,proyecto.cuadras,ancho);
+          return `El cambio solaparía los puestos ${refs.get(a.p.id) ?? 'sin referencia'} y ${refs.get(b.p.id) ?? 'sin referencia'}. Ajusta su posición.`;
         }
       }
     }
@@ -1117,6 +1181,386 @@ function referenciasCuadras(t: Tianguis | null, cuadras: Cuadra[]) {
   }
   return referencias;
 }
+// A/B son izquierda/derecha mirando en el sentido del eje. Si el eje no
+// tiene trazado, se utiliza provisionalmente el sentido de dibujo de la cuadra.
+function cuadraInvertida(t: Tianguis | null, c: Cuadra): boolean {
+  const eje = ejesDe(t).find(e => e.id === (c.ejeId ?? EJE_INICIAL));
+  if (!eje || eje.vertices.length < 2) return false;
+  const m = marcoCuadra(c);
+  const centro = m.local(centroCuadra(c));
+  let distancia = Infinity, sentido = 1;
+  for (let i=0; i<eje.vertices.length-1; i++) {
+    const a = m.local(eje.vertices[i]), b = m.local(eje.vertices[i+1]);
+    const dx = b[0]-a[0], dy = b[1]-a[1], l2 = dx*dx+dy*dy;
+    if (l2 < 1e-10) continue;
+    const f = Math.max(0,Math.min(1,((centro[0]-a[0])*dx+(centro[1]-a[1])*dy)/l2));
+    const d = Math.hypot(centro[0]-a[0]-f*dx,centro[1]-a[1]-f*dy);
+    if (d < distancia) { distancia = d; sentido = dx/Math.sqrt(l2); }
+  }
+  // Una cuadra casi perpendicular al segmento no tiene un sentido inequívoco.
+  // Usar las estaciones de sus extremos como desempate.
+  if (Math.abs(sentido) < 1e-6) {
+    return posicionEje(eje.vertices,c.tramo.fin).orden < posicionEje(eje.vertices,c.tramo.inicio).orden;
+  }
+  return sentido < 0;
+}
+const CARRIL_INVERSO: Record<Carril, Carril> = {
+  'Perimetral A':'Perimetral B', 'Perimetral B':'Perimetral A',
+  'Central A':'Central B', 'Central B':'Central A',
+  'Central sencilla':'Central sencilla', 'Central fusionado':'Central fusionado', 'Irregular':'Irregular'
+};
+const CODIGOS_CARRIL: Record<Carril,string> = {
+  'Perimetral A':'PA', 'Perimetral B':'PB', 'Central A':'CA', 'Central B':'CB',
+  'Central sencilla':'CS', 'Central fusionado':'CF', 'Irregular':'IR'
+};
+function nombreCarrilEspacial(t: Tianguis | null,c: Cuadra,carril: Carril): Carril {
+  return cuadraInvertida(t,c) ? CARRIL_INVERSO[carril] : carril;
+}
+function codigoTianguis(t: Tianguis | null): string {
+  return t ? t.id.replace(/^T(\d+)$/,(_,n:string)=>`T${n.padStart(2,'0')}`) : 'T?';
+}
+// Estación del centro de un puesto en el marco original de la cuadra.
+// En los irregulares se usa el centro medio de sus vértices. En las fusiones,
+// el centro del intervalo ocupado por sus piezas, sin subdividir el puesto.
+function estacionPuesto(c: Cuadra, p: Puesto, geometria: ReturnType<typeof geometriaCarriles>): number {
+  const m = marcoCuadra(c);
+  if (p.carril === 'Irregular' && p.vertices?.length) {
+    return p.vertices.reduce((s,v)=>s+m.local(v)[0],0)/p.vertices.length;
+  }
+  const xs = piezas(p).flatMap(q => {
+    const e = geometria[q.carril];
+    const a = puntoMedio(e.inicio), b = puntoMedio(e.fin);
+    return [m.local(lerp(a,b,q.desde))[0],m.local(lerp(a,b,q.hasta))[0]];
+  });
+  return xs.length ? (Math.min(...xs)+Math.max(...xs))/2 : 0;
+}
+function referenciasPuestos(t: Tianguis | null, cuadras: Cuadra[], ancho: number,
+    refs = referenciasCuadras(t,cuadras)): Map<string,string> {
+  const resultado = new Map<string,string>();
+  for (const c of cuadras) {
+    if (!c.puestos.length) continue;
+    const inversa = cuadraInvertida(t,c);
+    const geometria = geometriaCarriles(c,obtenerGuias(c,ancho));
+    const grupos = new Map<string,{p:Puesto;orden:number}[]>();
+    for (const p of c.puestos) {
+      const codigo = CODIGOS_CARRIL[inversa ? CARRIL_INVERSO[p.carril] : p.carril];
+      const grupo = grupos.get(codigo) ?? [];
+      grupo.push({p,orden:estacionPuesto(c,p,geometria)*(inversa?-1:1)});
+      grupos.set(codigo,grupo);
+    }
+    for (const [codigo,grupo] of grupos) {
+      grupo.sort((a,b)=>a.orden-b.orden || a.p.id.localeCompare(b.p.id));
+      grupo.forEach(({p},i)=>resultado.set(p.id,`${codigoTianguis(t)}-${refs.get(c.id)?.codigo ?? c.id}-${codigo}-${String(i+1).padStart(3,'0')}`));
+    }
+  }
+  return resultado;
+}
+function referenciaPuestoActual(proyecto: Proyecto, id: string): string {
+  return referenciasPuestos(proyecto.tianguis,proyecto.cuadras,proyecto.anchoVisual ?? 1.75).get(id) ?? 'sin referencia';
+}
+
+// Catálogo global, independiente de la distribución activa y su historial geométrico.
+type CategoriaComercial = { id: string; nombre: string; color: string };
+const ALMACEN_CATEGORIAS = 'marchantitos-categorias-v1';
+const COLOR_CATEGORIA = '#287f68';
+function claveCategoria(nombre: string) {
+  return nombre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('es');
+}
+function validarCategoria(lista: CategoriaComercial[], nombre: string, color: string, id: string | null): string | null {
+  const clave = claveCategoria(nombre);
+  if (!clave) return 'Introduce el nombre de la categoría.';
+  if (nombre.trim().length > 80) return 'El nombre debe tener como máximo 80 caracteres.';
+  if (!/^#[0-9a-f]{6}$/i.test(color)) return 'Selecciona un color válido.';
+  if (clave === 'sin categoria') return 'El nombre «Sin categoría» está reservado por el sistema.';
+  if (color.toLowerCase() === COLOR_SIN_CATEGORIA) return 'Ese gris está reservado para los puestos sin categoría. Selecciona otro color.';
+  if (lista.some(c => c.id !== id && claveCategoria(c.nombre) === clave)) return 'Ya existe una categoría con ese nombre.';
+  return null;
+}
+function cargarCategorias(): { datos: CategoriaComercial[]; error: string } {
+  try {
+    const raw = localStorage.getItem(ALMACEN_CATEGORIAS);
+    if (raw === null) return { datos: [], error: '' };
+    const datos: unknown = JSON.parse(raw);
+    if (!Array.isArray(datos) || !datos.every(c => c && typeof c.id === 'string' && ES_UUID.test(c.id) &&
+        typeof c.nombre === 'string' && !!claveCategoria(c.nombre) && typeof c.color === 'string' && /^#[0-9a-f]{6}$/i.test(c.color)) ||
+        new Set(datos.map(c => c.id)).size !== datos.length || new Set(datos.map(c => claveCategoria(c.nombre))).size !== datos.length) {
+      throw new Error('Catálogo no válido');
+    }
+    return { datos, error: '' };
+  } catch {
+    return { datos: [], error: 'No se pudo leer el catálogo local. No se sobrescribirán sus datos. Revisa el almacenamiento antes de continuar.' };
+  }
+}
+function SeccionPanel({ titulo, children, inicial = false, activa = false }: {
+  titulo: string; children: ReactNode; inicial?: boolean; activa?: boolean;
+}) {
+  const [abierta, setAbierta] = useState(inicial);
+  useEffect(() => { if (activa) setAbierta(true); }, [activa]);
+  const visible = abierta || activa;
+  return <section className="seccion-panel">
+    <h4><button type="button" className="seccion-panel-toggle" aria-expanded={visible}
+        disabled={activa} title={activa ? 'Sección abierta mientras editas' : undefined}
+        onClick={() => setAbierta(v => !v)}>
+      <span>{titulo}</span><span className="seccion-panel-flecha" aria-hidden="true">{visible ? '⌃' : '⌄'}</span>
+    </button></h4>
+    <div className="seccion-panel-contenido" hidden={!visible}>{children}</div>
+  </section>;
+}
+function CatalogoCategorias({ inicial, categorias, setCategorias, enUso }: {
+  inicial: ReturnType<typeof cargarCategorias>; categorias: CategoriaComercial[];
+  setCategorias: (datos: CategoriaComercial[]) => void;
+  enUso: (id: string) => boolean;
+}) {
+  const [busqueda, setBusqueda] = useState('');
+  const [edicion, setEdicion] = useState<{ id: string | null; nombre: string; color: string } | null>(null);
+  const [error, setError] = useState('');
+  const [aviso, setAviso] = useState('');
+  const resultados = categorias.filter(c => claveCategoria(c.nombre).includes(claveCategoria(busqueda)))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  function persistir(datos: CategoriaComercial[]) {
+    if (inicial.error) return false;
+    try { localStorage.setItem(ALMACEN_CATEGORIAS, JSON.stringify(datos)); }
+    catch { setError('No se pudo guardar el catálogo. No se aplicaron los cambios.'); return false; }
+    setCategorias(datos); setError(''); return true;
+  }
+  function guardar() {
+    if (!edicion || inicial.error) return;
+    const nombre = edicion.nombre.trim().replace(/\s+/g, ' ');
+    const errorValidacion = validarCategoria(categorias, nombre, edicion.color, edicion.id);
+    if (errorValidacion) { setError(errorValidacion); return; }
+    const categoria = { id: edicion.id ?? nuevoUUID(), nombre, color: edicion.color.toLowerCase() };
+    const datos = edicion.id ? categorias.map(c => c.id === edicion.id ? categoria : c) : [...categorias, categoria];
+    if (persistir(datos)) { setEdicion(null); setBusqueda(''); setAviso('Categoría guardada.'); }
+  }
+  function eliminar(c: CategoriaComercial) {
+    if (enUso(c.id)) { setError('La categoría está vinculada a puestos actuales o recuperables mediante el historial. Retira las asignaciones y, si procede, inicia una nueva sesión antes de eliminarla.'); return; }
+    if (!window.confirm(`¿Eliminar la categoría «${c.nombre}»?`)) return;
+    if (persistir(categorias.filter(a => a.id !== c.id))) {
+      setAviso('Categoría eliminada.');
+      if (edicion?.id === c.id) setEdicion(null);
+    }
+  }
+  return <section className="catalogo-categorias" aria-labelledby="titulo-categorias">
+    <div className="catalogo-cabecera"><h3 id="titulo-categorias">Categorías comerciales</h3></div>
+    <p className="nota">Catálogo común a todos los tianguis. Crea las categorías que utilizarás para clasificar los puestos.</p>
+    {inicial.error ? <p className="catalogo-error" role="alert">{inicial.error}</p> : <>
+      <div className="catalogo-barra">
+        <input type="search" aria-label="Buscar categoría" placeholder="Buscar categoría…" value={busqueda} onChange={e => setBusqueda(e.target.value)}/>
+        <button type="button" disabled={!!edicion} onClick={() => { setEdicion({ id: null, nombre: '', color: COLOR_CATEGORIA }); setError(''); setAviso(''); }}>＋ Nueva</button>
+      </div>
+      {edicion && <form className="catalogo-form" onSubmit={e => { e.preventDefault(); guardar(); }}>
+        <strong>{edicion.id ? 'Editar categoría' : 'Nueva categoría'}</strong>
+        <label htmlFor="categoria-nombre">Nombre</label>
+        <input id="categoria-nombre" type="text" autoFocus required maxLength={80} value={edicion.nombre} placeholder="Ej. Frutas y verduras" onChange={e => setEdicion({ ...edicion, nombre: e.target.value })}/>
+        <label htmlFor="categoria-color">Color de identificación</label>
+        <div className="catalogo-color"><input id="categoria-color" type="color" value={edicion.color} onChange={e => setEdicion({ ...edicion, color: e.target.value })}/><span>{edicion.color.toUpperCase()}</span></div>
+        <p className="nota">El gris #B4BCC5 identifica exclusivamente a los puestos sin categoría.</p>
+        <div className="catalogo-acciones"><button type="button" onClick={() => { setEdicion(null); setError(''); }}>Cancelar</button><button className="catalogo-guardar" type="submit">Guardar</button></div>
+      </form>}
+      {error && <p role="alert" className="catalogo-error">{error}</p>}
+      {aviso && <p role="status" className="mensaje">{aviso}</p>}
+      <div className="catalogo-lista">
+        {resultados.map(c => <div className="catalogo-fila" key={c.id}>
+          <span className="catalogo-muestra" style={{ backgroundColor: c.color }} aria-label={`Color ${c.color}`}/>
+          <span className="catalogo-nombre">{c.nombre}{c.color.toLowerCase() === COLOR_SIN_CATEGORIA && <small className="catalogo-error"> · Cambia el color reservado</small>}</span>
+          <button type="button" disabled={!!edicion} onClick={() => { setEdicion({ ...c }); setAviso(''); setError(''); }}>Editar</button>
+          <button type="button" className="catalogo-eliminar" disabled={!!edicion} onClick={() => eliminar(c)}>Eliminar</button>
+        </div>)}
+        {!resultados.length && <p className="nota catalogo-vacio">{categorias.length ? 'No hay coincidencias.' : 'Aún no hay categorías. Crea la primera para comenzar.'}</p>}
+      </div>
+      <p className="nota">Guardado local automático. Asigna las categorías desde la ficha del puesto.</p>
+    </>}
+  </section>;
+}
+
+// Catálogo independiente: código monotónico, UUID estable y sin datos personales sensibles.
+type Comerciante = { id: string; codigo: string; nombre: string; observaciones: string };
+type RegistroComerciantes = { siguiente: number; datos: Comerciante[] };
+const ALMACEN_COMERCIANTES = 'marchantitos-comerciantes-v1';
+function codigoComerciante(n: number): string { return `COM-${String(n).padStart(4, '0')}`; }
+function cargarComerciantes(): { registro: RegistroComerciantes; error: string } {
+  const vacio = { siguiente: 1, datos: [] as Comerciante[] };
+  try {
+    const raw = localStorage.getItem(ALMACEN_COMERCIANTES);
+    if (raw === null) return { registro: vacio, error: '' };
+    const r = JSON.parse(raw) as RegistroComerciantes;
+    if (!r || !Number.isSafeInteger(r.siguiente) || r.siguiente < 1 || !Array.isArray(r.datos) ||
+      !r.datos.every(c => c && typeof c.id === 'string' && ES_UUID.test(c.id) &&
+        typeof c.codigo === 'string' && /^COM-\d{4,}$/.test(c.codigo) &&
+        Number(c.codigo.slice(4)) >= 1 && Number(c.codigo.slice(4)) < r.siguiente &&
+        typeof c.nombre === 'string' && !!c.nombre.trim() && typeof c.observaciones === 'string') ||
+      new Set(r.datos.map(c => c.id)).size !== r.datos.length || new Set(r.datos.map(c => c.codigo)).size !== r.datos.length) {
+      throw new Error('Catálogo no válido');
+    }
+    return { registro: r, error: '' };
+  } catch {
+    return { registro: vacio, error: 'No se pudo leer el catálogo de comerciantes. Se conservará el almacenamiento original.' };
+  }
+}
+function guardarComerciante(registro: RegistroComerciantes, edicion: { id: string | null; nombre: string; observaciones: string }): RegistroComerciantes {
+  const nombre = edicion.nombre.trim().replace(/\s+/g, ' ');
+  const observaciones = edicion.observaciones.trim();
+  if (!nombre || nombre.length > 100 || observaciones.length > 500) throw new Error('Introduce un nombre o alias válido (hasta 100 caracteres) y observaciones de hasta 500 caracteres.');
+  if (edicion.id !== null) {
+    if (!registro.datos.some(c => c.id === edicion.id)) throw new Error('El comerciante ya no existe.');
+    return { ...registro, datos: registro.datos.map(c => c.id === edicion.id ? { ...c, nombre, observaciones } : c) };
+  }
+  if (!Number.isSafeInteger(registro.siguiente + 1)) throw new Error('No quedan códigos disponibles.');
+  return { siguiente: registro.siguiente + 1, datos: [...registro.datos, { id: nuevoUUID(), codigo: codigoComerciante(registro.siguiente), nombre, observaciones }] };
+}
+function CatalogoComerciantes({ inicial, registro, setRegistro, asignaciones, enUso }: {
+  inicial: ReturnType<typeof cargarComerciantes>; registro: RegistroComerciantes;
+  setRegistro: (r: RegistroComerciantes) => void; asignaciones: AsignacionPuesto[];
+  enUso: (id: string) => boolean;
+}) {
+  const [busqueda, setBusqueda] = useState('');
+  const [edicion, setEdicion] = useState<{ id: string | null; nombre: string; observaciones: string } | null>(null);
+  const [error, setError] = useState('');
+  const [aviso, setAviso] = useState('');
+  const resultados = registro.datos.filter(c => claveCategoria(`${c.codigo} ${c.nombre}`).includes(claveCategoria(busqueda)))
+    .sort((a,b) => a.nombre.localeCompare(b.nombre,'es') || a.codigo.localeCompare(b.codigo,'es'));
+  function persistir(r: RegistroComerciantes) {
+    if (inicial.error) return false;
+    try { localStorage.setItem(ALMACEN_COMERCIANTES, JSON.stringify(r)); }
+    catch { setError('No se pudo guardar el catálogo. No se aplicaron los cambios.'); return false; }
+    setRegistro(r); setError(''); return true;
+  }
+  function guardar() {
+    if (!edicion) return;
+    try {
+      if (persistir(guardarComerciante(registro, edicion))) {
+        setEdicion(null); setBusqueda(''); setAviso('Comerciante guardado.');
+      }
+    } catch (e) { setError(e instanceof Error ? e.message : 'No se pudo guardar.'); }
+  }
+  function eliminar(c: Comerciante) {
+    if (enUso(c.id)) { setError('El comerciante está asignado a puestos actuales o recuperables mediante el historial. Retira las asignaciones y, si procede, inicia una nueva sesión antes de eliminarlo.'); return; }
+    if (window.confirm(`¿Eliminar al comerciante «${c.nombre}» (${c.codigo})?`)) {
+      if (persistir({ ...registro, datos: registro.datos.filter(a => a.id !== c.id) })) setAviso('Comerciante eliminado.');
+    }
+  }
+  return <section className="catalogo-comerciantes" aria-labelledby="titulo-comerciantes">
+    <div className="catalogo-cabecera"><h3 id="titulo-comerciantes">Comerciantes</h3></div>
+    <p className="nota">Registra un comerciante una sola vez, independientemente de los tianguis en los que trabaje.</p>
+    {inicial.error ? <p className="catalogo-error" role="alert">{inicial.error}</p> : <>
+      <div className="catalogo-barra">
+        <input type="search" aria-label="Buscar comerciante" placeholder="Nombre, alias o código…" value={busqueda} onChange={e => setBusqueda(e.target.value)}/>
+        <button type="button" disabled={!!edicion} onClick={() => { setEdicion({ id: null, nombre: '', observaciones: '' }); setError(''); setAviso(''); }}>＋ Nuevo</button>
+      </div>
+      {edicion && <form className="catalogo-form" onSubmit={e => { e.preventDefault(); guardar(); }}>
+        <strong>{edicion.id ? 'Editar comerciante' : 'Nuevo comerciante'}</strong>
+        <p className="nota">{edicion.id ? registro.datos.find(c => c.id === edicion.id)?.codigo : codigoComerciante(registro.siguiente)}</p>
+        <label htmlFor="comerciante-nombre">Nombre o alias</label>
+        <input id="comerciante-nombre" type="text" required maxLength={100} autoFocus placeholder="Ej. Calzado Pedro" value={edicion.nombre} onChange={e => setEdicion({ ...edicion, nombre: e.target.value })}/>
+        <label htmlFor="comerciante-observaciones">Observaciones (opcional)</label>
+        <textarea id="comerciante-observaciones" rows={3} maxLength={500} placeholder="Información comercial adicional" value={edicion.observaciones} onChange={e => setEdicion({ ...edicion, observaciones: e.target.value })}/>
+        <div className="catalogo-acciones"><button type="button" onClick={() => { setEdicion(null); setError(''); }}>Cancelar</button><button type="submit" className="catalogo-guardar">Guardar</button></div>
+      </form>}
+      {error && <p role="alert" className="catalogo-error">{error}</p>}
+      {aviso && <p role="status" className="mensaje">{aviso}</p>}
+      {resultados.map(c => <div className="catalogo-fila" key={c.id}>
+        <span className="comerciante-icono" aria-hidden="true">{c.nombre.slice(0,1).toUpperCase()}</span>
+        <div className="catalogo-nombre"><strong>{c.nombre}</strong><div className="nota">{c.codigo}</div>{c.observaciones && <div className="nota comerciante-observaciones">{c.observaciones}</div>}
+          <details className="asignaciones-comerciante"><summary>Puestos asociados</summary>
+            {asignaciones.filter(a => a.comercianteId === c.id).map(a => <div key={`${a.tianguisId}-${a.puestoId}`} className="asignacion-fila"><strong>{a.tianguis}</strong><span>{a.codigo}{a.nombre ? ` · ${a.nombre}` : ''}</span><small>{a.dias.join(', ')} · {a.publicado ? 'Publicado' : 'Borrador'} · {a.activo ? 'Activo' : 'Inactivo'}</small></div>)}
+            {!asignaciones.some(a => a.comercianteId === c.id) && <p className="nota">Sin puestos asignados.</p>}
+          </details></div>
+        <button type="button" disabled={!!edicion} onClick={() => { setEdicion({ id:c.id, nombre:c.nombre, observaciones:c.observaciones }); setError(''); setAviso(''); }}>Editar</button>
+        <button type="button" className="catalogo-eliminar" disabled={!!edicion} onClick={() => eliminar(c)}>Eliminar</button>
+      </div>)}
+      {!resultados.length && <p className="nota catalogo-vacio">{registro.datos.length ? 'No hay coincidencias.' : 'Aún no hay comerciantes. Crea el primero para comenzar.'}</p>}
+      <p className="nota">Guardado local automático. Un comerciante puede tener puestos en diferentes tianguis.</p>
+    </>}
+  </section>;
+}
+
+function colorPuesto(p: Puesto, modo: ModoColorPuestos, categorias: CategoriaComercial[]): string {
+  if (modo === 'carriles') return COLORES[p.carril];
+  const color = categorias.find(c => c.id === p.categoriaId)?.color;
+  // Si una categoría anterior ya usaba el nuevo gris reservado, no se confunde
+  // con un puesto sin categoría. Su registro se conserva y se pide corregirlo.
+  return color?.toLowerCase() === COLOR_SIN_CATEGORIA ? '#d1d5db' : color ?? COLOR_SIN_CATEGORIA;
+}
+
+type DatosComerciales = Pick<Puesto, 'categoriaId' | 'comercianteId' | 'nombreComercial' | 'descripcionComercial' | 'aperturaParticular' | 'cierreParticular' | 'aceptaTarjeta' | 'contactoComercial' | 'activo'>;
+function puestoActivo(p: Puesto): boolean { return p.activo !== false; }
+// Regla que aplicará también la futura interfaz del visitante.
+function puestoVisibleVisitante(t: Tianguis, p: Puesto): boolean { return t.estado === 'publicado' && puestoActivo(p); }
+function tieneDatosComerciales(p: Puesto): boolean {
+  return !!(p.categoriaId || p.comercianteId || p.nombreComercial || p.descripcionComercial || p.aperturaParticular || p.cierreParticular || p.aceptaTarjeta || p.contactoComercial) || !puestoActivo(p);
+}
+function catalogoEnUso(proyectos: Proyecto[], campo: 'categoriaId' | 'comercianteId', id: string): boolean {
+  return proyectos.some(pr => distribuciones(pr).some(d => d.cuadras.some(c => c.puestos.some(p => p[campo] === id))));
+}
+type AsignacionPuesto = { puestoId: string; comercianteId: string; tianguisId: string; tianguis: string; codigo: string; nombre: string; dias: string[]; publicado: boolean; activo: boolean };
+function asignacionesComerciales(pr: Proyecto): AsignacionPuesto[] {
+  return distribuciones(pr).flatMap(d => {
+    if (!d.cuadras.some(c=>c.puestos.some(p=>p.comercianteId))) return [];
+    const codigos = referenciasPuestos(d.tianguis, d.cuadras, d.anchoVisual ?? 1.75);
+    return d.cuadras.flatMap(c => c.puestos.filter(p => !!p.comercianteId).map(p => ({
+      puestoId: p.id, comercianteId: p.comercianteId!, tianguisId: d.tianguis.id, tianguis: d.tianguis.nombre,
+      codigo: codigos.get(p.id) ?? 'Sin referencia', nombre: p.nombreComercial ?? '', dias: d.tianguis.dias,
+      publicado: d.tianguis.estado === 'publicado', activo: puestoActivo(p)
+    })));
+  }).sort((a,b) => a.tianguis.localeCompare(b.tianguis,'es') || a.codigo.localeCompare(b.codigo,'es',{numeric:true}));
+}
+function validarDatosPuesto(datos: DatosComerciales, categorias: CategoriaComercial[], comerciantes: Comerciante[]): string | null {
+  if (datos.categoriaId && !categorias.some(c => c.id === datos.categoriaId && c.color.toLowerCase() !== COLOR_SIN_CATEGORIA)) return 'Selecciona una categoría válida. Corrige primero cualquier color reservado en el catálogo.';
+  if (datos.comercianteId && !comerciantes.some(c => c.id === datos.comercianteId)) return 'Selecciona un comerciante existente.';
+  if (!!datos.aperturaParticular !== !!datos.cierreParticular) return 'Introduce ambas horas del horario particular o deja las dos vacías.';
+  if (datos.aperturaParticular && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(datos.aperturaParticular) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(datos.cierreParticular ?? '') || datos.aperturaParticular === datos.cierreParticular)) return 'El horario particular debe contener dos horas válidas y diferentes.';
+  if ((datos.nombreComercial?.length ?? 0)>100 || (datos.descripcionComercial?.length ?? 0)>500 || (datos.contactoComercial?.length ?? 0)>160) return 'Revisa la longitud de los campos comerciales.';
+  return null;
+}
+function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes, errorCatalogos, guardar, cancelar }: {
+  puesto: Puesto; tianguis: Tianguis; categorias: CategoriaComercial[]; comerciantes: Comerciante[];
+  errorCatalogos: boolean; guardar: (datos: DatosComerciales) => boolean; cancelar: () => void;
+}) {
+  const [datos, setDatos] = useState<DatosComerciales>(() => ({
+    nombreComercial: puesto.nombreComercial ?? '', descripcionComercial: puesto.descripcionComercial ?? '',
+    categoriaId: puesto.categoriaId ?? '', comercianteId: puesto.comercianteId ?? '',
+    aperturaParticular: puesto.aperturaParticular ?? '', cierreParticular: puesto.cierreParticular ?? '',
+    aceptaTarjeta: !!puesto.aceptaTarjeta, contactoComercial: puesto.contactoComercial ?? '', activo: puestoActivo(puesto)
+  }));
+  const [busqueda, setBusqueda] = useState('');
+  const [error, setError] = useState('');
+  const resultados = comerciantes.filter(c => claveCategoria(`${c.codigo} ${c.nombre}`).includes(claveCategoria(busqueda))).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+  const asignado = comerciantes.find(c => c.id === datos.comercianteId);
+  const disponibles = categorias.filter(c => c.color.toLowerCase() !== COLOR_SIN_CATEGORIA).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+  function editar<K extends keyof DatosComerciales>(campo: K, valor: DatosComerciales[K]) { setDatos(d => ({ ...d, [campo]: valor })); setError(''); }
+  function confirmar() {
+    if (errorCatalogos) return;
+    const nuevos = { ...datos, nombreComercial: datos.nombreComercial?.trim(), descripcionComercial: datos.descripcionComercial?.trim(), contactoComercial: datos.contactoComercial?.trim(), categoriaId: datos.categoriaId || undefined, comercianteId: datos.comercianteId || undefined, aperturaParticular: datos.aperturaParticular || undefined, cierreParticular: datos.cierreParticular || undefined };
+    const problema = validarDatosPuesto(nuevos, categorias, comerciantes);
+    if (problema) { setError(problema); return; }
+    if (!guardar(nuevos)) setError('No se pudieron guardar los cambios. Comprueba que el puesto sigue disponible.');
+  }
+  return <form className="ficha-comercial" onSubmit={e=>{e.preventDefault(); confirmar();}}>
+    <h3>Información comercial</h3>
+    <label htmlFor="ficha-nombre">Nombre comercial</label><input id="ficha-nombre" maxLength={100} value={datos.nombreComercial} onChange={e=>editar('nombreComercial',e.target.value)} placeholder="Ej. Calzado Pedro"/>
+    <label htmlFor="ficha-categoria">Categoría</label><select id="ficha-categoria" value={datos.categoriaId} onChange={e=>editar('categoriaId',e.target.value)}>
+      <option value="">Sin categoría</option>{datos.categoriaId && !disponibles.some(c=>c.id===datos.categoriaId) && <option value={datos.categoriaId}>Categoría no disponible (revisar catálogo)</option>}
+      {disponibles.map(c=><option key={c.id} value={c.id}>{c.nombre}</option>)}
+    </select>
+    <span className="ficha-color"><span className="catalogo-muestra" style={{backgroundColor: disponibles.find(c=>c.id===datos.categoriaId)?.color ?? COLOR_SIN_CATEGORIA}}/>{disponibles.find(c=>c.id===datos.categoriaId)?.nombre ?? 'Sin categoría'}</span>
+    {!disponibles.length && <p className="nota">Crea categorías en su catálogo para poder asignarlas.</p>}
+    <label htmlFor="ficha-descripcion">Descripción</label><textarea id="ficha-descripcion" rows={3} maxLength={500} value={datos.descripcionComercial} onChange={e=>editar('descripcionComercial',e.target.value)}/>
+    <label>Horario particular (opcional)</label><div className="ficha-horario"><label>Apertura<input type="time" value={datos.aperturaParticular} onChange={e=>editar('aperturaParticular',e.target.value)}/></label><label>Cierre<input type="time" value={datos.cierreParticular} onChange={e=>editar('cierreParticular',e.target.value)}/></label></div>
+    <p className="nota">Sin horario particular se utiliza el del tianguis ({tianguis.apertura}–{tianguis.cierre}).</p>
+    <label className="ficha-check"><input type="checkbox" checked={datos.aceptaTarjeta} onChange={e=>editar('aceptaTarjeta',e.target.checked)}/> Acepta pagos con tarjeta</label>
+    <label htmlFor="ficha-contacto">Contacto comercial (opcional)</label><input id="ficha-contacto" maxLength={160} value={datos.contactoComercial} onChange={e=>editar('contactoComercial',e.target.value)} placeholder="Solo datos comerciales ficticios para el piloto"/>
+    <h3>Comerciante asignado</h3>
+    <div className="ficha-asignado"><span>{asignado ? `${asignado.codigo} · ${asignado.nombre}` : datos.comercianteId ? 'Registro no disponible' : 'Sin comerciante asignado'}</span>{datos.comercianteId && <button type="button" onClick={()=>editar('comercianteId','')}>Retirar</button>}</div>
+    <input type="search" aria-label="Buscar comerciante" placeholder="Buscar nombre, alias o código…" value={busqueda} onChange={e=>setBusqueda(e.target.value)}/>
+    <div className="ficha-resultados">{resultados.map(c=><button type="button" key={c.id} aria-pressed={datos.comercianteId===c.id} onClick={()=>{editar('comercianteId',c.id);setBusqueda('');}}>{c.codigo} · {c.nombre}</button>)}{!resultados.length && <p className="nota">{comerciantes.length?'Sin coincidencias.':'Registra comerciantes en su catálogo.'}</p>}</div>
+    <h3>Disponibilidad</h3><label className="ficha-check"><input type="checkbox" checked={datos.activo} onChange={e=>editar('activo',e.target.checked)}/> Puesto activo</label>
+    <p className="nota">{puestoVisibleVisitante(tianguis,{...puesto,...datos}) ? 'Visible para el visitante cuando se implemente su interfaz.' : 'No visible para el visitante: tianguis en borrador o puesto inactivo.'}</p>
+    {errorCatalogos && <p className="catalogo-error">No se pudo leer un catálogo. El guardado comercial está bloqueado para proteger sus asignaciones.</p>}
+    {error && <p className="catalogo-error" role="alert">{error}</p>}
+    <div className="ficha-acciones"><button type="button" onClick={cancelar}>Cancelar</button><button type="submit" disabled={errorCatalogos} className="ficha-guardar">Guardar cambios</button></div>
+  </form>;
+}
+
 function App() {
   const inicial = useMemo(
       cargarProyecto,
@@ -1125,6 +1569,14 @@ function App() {
 
   const [proyecto, setProyecto] =
       useState<Proyecto>(inicial);
+  const [moduloAdmin, setModuloAdmin] = useState<ModuloAdmin>('mapa');
+  const moduloAdminRef = useRef<ModuloAdmin>('mapa');
+  const [catalogoInicial] = useState(cargarCategorias);
+  const [categorias, setCategorias] = useState(catalogoInicial.datos);
+  const [comerciantesInicial] = useState(cargarComerciantes);
+  const [registroComerciantes, setRegistroComerciantes] = useState(comerciantesInicial.registro);
+  const asignaciones = useMemo(() => moduloAdmin === 'comerciantes' ? asignacionesComerciales(proyecto) : [], [proyecto, moduloAdmin]);
+  const [modoColor, setModoColor] = useState<ModoColorPuestos>('categorias');
   const historialRef = useRef<{ anteriores: Proyecto[]; siguientes: Proyecto[] }>({
     anteriores: [], siguientes: []
   });
@@ -1160,6 +1612,9 @@ function App() {
   const [menuContextual, setMenuContextual] =
       useState<MenuContextual | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const [fichaPuestoId, setFichaPuestoId] = useState<string | null>(null);
+  const [focoComerciante, setFocoComerciante] = useState(false);
+  const fichaDialogRef = useRef<HTMLDialogElement>(null);
   const ignorarClickContextualRef = useRef(0);
 
   const [listo, setListo] =
@@ -1282,25 +1737,30 @@ function App() {
       )
   );
 
-  const numeroPuestoRef = useRef(
-      Math.max(
-          0,
-          ...cuadrasIniciales.flatMap(
-              c => c.puestos.flatMap(p => [
-                Number(p.id.slice(1)) || 0,
-
-                ...piezas(p).map(
-                    x => Number(x.id.slice(1)) || 0
-                )
-              ])
-          )
-      )
-  );
 
   const ejes = ejesDe(proyecto.tianguis);
   const ejeActivo = ejes.find(e => e.id === ejeSeleccionado) ?? ejes[0];
-  const referencias = referenciasCuadras(proyecto.tianguis, proyecto.cuadras);
+  const referencias = useMemo(()=>referenciasCuadras(proyecto.tianguis, proyecto.cuadras),[proyecto.tianguis,proyecto.cuadras]);
+  const codigosPuestos = useMemo(()=>referenciasPuestos(proyecto.tianguis,proyecto.cuadras,anchoCalle,referencias),[proyecto.tianguis,proyecto.cuadras,anchoCalle,referencias]);
+  const referenciaPuesto = (id: string) => codigosPuestos.get(id) ?? 'sin referencia';
   const referenciaCuadra = (c: Cuadra) => referencias.get(c.id)?.codigo ?? c.id;
+  const referenciaPuestoCorta = (id: string) => {
+    const completa = referenciaPuesto(id);
+    const prefijo = `${codigoTianguis(proyecto.tianguis)}-`;
+    return completa.startsWith(prefijo) ? completa.slice(prefijo.length) : completa;
+  };
+  const cuadraFicha = fichaPuestoId ? proyecto.cuadras.find(c => c.puestos.some(p => p.id === fichaPuestoId)) : undefined;
+  const puestoFicha = cuadraFicha?.puestos.find(p => p.id === fichaPuestoId);
+  const ejeFicha = cuadraFicha ? ejes.find(e => e.id === (cuadraFicha.ejeId ?? EJE_INICIAL)) : undefined;
+  useEffect(() => {
+    if (!fichaPuestoId) return;
+    if (!puestoFicha) { setFichaPuestoId(null); return; }
+    const dialogo = fichaDialogRef.current;
+    if (dialogo && !dialogo.open) {
+      dialogo.showModal();
+      if (focoComerciante) dialogo.querySelector<HTMLInputElement>('input[aria-label="Buscar comerciante"]')?.focus();
+    }
+  }, [fichaPuestoId, puestoFicha, focoComerciante]);
   useEffect(() => {
     ejeSeleccionadoRef.current = ejeActivo?.id ?? EJE_INICIAL;
     if (ejeActivo && ejeSeleccionado !== ejeActivo.id) setEjeSeleccionado(ejeActivo.id);
@@ -1363,11 +1823,6 @@ function App() {
         partes: [] as Parte[]
       };
 
-  const totalPuestos =
-      proyecto.cuadras.reduce(
-          (n, c) => n + c.puestos.length,
-          0
-      );
 
   // ------------------------------------------------
   // SELECCIÓN CON CTRL / COMMAND
@@ -1566,6 +2021,27 @@ function App() {
     return true;
   }
 
+  function catalogoReferenciado(campo: 'categoriaId' | 'comercianteId', id: string) {
+    const h = historialRef.current;
+    return catalogoEnUso([proyectoRef.current, ...h.anteriores, ...h.siguientes], campo, id);
+  }
+  function guardarDatosPuesto(cid: string, pid: string, datos: DatosComerciales) {
+    const actual = proyectoRef.current.cuadras.find(c=>c.id===cid)?.puestos.find(p=>p.id===pid);
+    if (!actual) return false;
+    const nuevo = {...actual,...datos};
+    const aplicado = cambiarProyecto(p=>({...p, cuadras:p.cuadras.map(c=>c.id===cid?{...c,puestos:c.puestos.map(q=>q.id===pid?nuevo:q)}:c)}), false);
+    if (aplicado || JSON.stringify(actual)===JSON.stringify(nuevo)) { setMensaje('Ficha del puesto guardada.'); return true; }
+    return false;
+  }
+  function alternarPuesto(cid: string, pid: string) {
+    const p = proyectoRef.current.cuadras.find(c=>c.id===cid)?.puestos.find(q=>q.id===pid);
+    if (!p) return;
+    const activo = !puestoActivo(p);
+    if (cambiarProyecto(pr=>({...pr,cuadras:pr.cuadras.map(c=>c.id===cid?{...c,puestos:c.puestos.map(q=>q.id===pid?{...q,activo}:q)}:c)}),false)) {
+      setMensaje(activo?'Puesto activado.':'Puesto desactivado. Se conserva su información y ubicación.');
+    }
+    setMenuContextual(null);
+  }
   function actualizarCuadra(id: string, editar: (c: Cuadra) => Cuadra) {
     return cambiarProyecto(p => ({
       ...p,
@@ -1628,7 +2104,7 @@ function App() {
 
   useEffect(() => {
     function teclado(e: KeyboardEvent) {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.repeat) return;
+      if (moduloAdminRef.current !== 'mapa' || !(e.ctrlKey || e.metaKey) || e.altKey || e.repeat || fichaDialogRef.current?.open) return;
       const objetivo = e.target;
       if (objetivo instanceof HTMLElement && (
           objetivo.isContentEditable || objetivo.closest('[contenteditable="true"], textarea, select') ||
@@ -1822,6 +2298,10 @@ function App() {
 
     // El punto de MapLibre usa coordenadas relativas al contenedor del mapa.
     function menuEnPunto(x: number, y: number, clientX: number, clientY: number) {
+      if (modoRef.current === 'eje') {
+        setMenuContextual({x:clientX,y:clientY,cuadraId:'',puestoId:null,carriles:[],ejeId:ejeEdicionRef.current ?? undefined,verticeEje:true});
+        return true;
+      }
       if (modoRef.current === 'editar-eje') {
         const v = verticesRef.current;
         let mejor: (NonNullable<ReturnType<typeof proyectarSobreSegmento>> & {lado:number}) | null = null;
@@ -2056,6 +2536,12 @@ function App() {
       }
       agregarTrama('trama-borrador-verde', [22, 135, 107]);
       agregarTrama('trama-borrador-gris', [100, 116, 139]);
+      const tramaInactiva = new Uint8Array(8 * 8 * 4);
+      for (let y=0;y<8;y++) for(let x=0;x<8;x++) {
+        const i=(y*8+x)*4; tramaInactiva[i]=71; tramaInactiva[i+1]=85; tramaInactiva[i+2]=105;
+        tramaInactiva[i+3]=(x+y)%8<2?185:0;
+      }
+      mapa.addImage('trama-puesto-inactivo',{width:8,height:8,data:tramaInactiva});
       mapa.addLayer({ id: 'referencia-mancha-relleno', type: 'fill', source: 'referencia-mancha',
         paint: { 'fill-color': '#64748B', 'fill-opacity': 0.13 } });
       mapa.addLayer({ id: 'referencia-mancha-trama', type: 'fill', source: 'referencia-mancha',
@@ -2216,10 +2702,12 @@ function App() {
 
         paint: {
           'fill-color': ['get', 'color'],
-          'fill-opacity': 0.88
+          'fill-opacity': ['case', ['==', ['get', 'activo'], false], 0.40, 0.88]
         }
       });
 
+      mapa.addLayer({ id: 'puestos-inactivos-trama', type: 'fill', source: 'puestos',
+        filter: ['==', ['get', 'activo'], false], paint: { 'fill-pattern': 'trama-puesto-inactivo' } });
       mapa.addLayer({
         id: 'puestos-borde',
         type: 'line',
@@ -2888,7 +3376,7 @@ function App() {
 
               tipoCalle: 'local',
               recorte: 0,
-              anchoPerimetral: 2,
+              anchoPerimetral: ANCHO_PERIMETRAL_INICIAL,
               anchoCentral: 1.1,
               guiasManuales: null,
               modoCentral: 'doble',
@@ -3177,7 +3665,9 @@ function App() {
               id: p.id,
               cuadraId: c.id,
               carril: p.carril,
-              color: COLORES[p.carril]
+              referencia: referenciaPuesto(p.id),
+              color: colorPuesto(p, modoColor, categorias),
+              activo: puestoActivo(p)
             };
 
             return figura;
@@ -3280,7 +3770,7 @@ function App() {
     perimetroPendiente,
     modo,
     filtroDia,
-    mostrarOtros, mostrarEjes, ejeActivo?.id
+    mostrarOtros, mostrarEjes, ejeActivo?.id, modoColor, categorias
   ]);
 
   // ------------------------------------------------
@@ -3417,7 +3907,7 @@ function App() {
       setMensaje('No se pudo comprobar el espacio libre del carril. No se creó el puesto.');
       return;
     }
-    const nuevoId = `P${numeroPuestoRef.current + 1}`;
+    const nuevoId = nuevoUUID();
     const crear = (desde: number, hasta: number): Puesto => ({
       id: nuevoId, carril, desde, hasta
     });
@@ -3425,8 +3915,7 @@ function App() {
       if (comprobarSolapes(puestos)) return false;
       const aplicado = actualizarCuadra(id, actual => ({ ...actual, puestos }));
       if (aplicado) {
-        ++numeroPuestoRef.current;
-        setMensaje(`Puesto agregado en ${carril}.`);
+        setMensaje(`Puesto ${referenciaPuestoActual(proyectoRef.current,nuevoId)} agregado.`);
       }
       return aplicado;
     };
@@ -3463,11 +3952,12 @@ function App() {
     setMenuContextual(null);
     const afectados = c.puestos.filter(p => piezasOcupando(p, carril).length > 0);
     const cruzados = afectados.filter(p => piezas(p).some(x => x.carril !== carril));
+    if (cruzados.some(tieneDatosComerciales)) { setMensaje('Retira los datos comerciales y activa los puestos fusionados afectados antes de eliminar parcialmente sus carriles.'); return; }
     const detalle = cruzados.length
         ? ` ${cruzados.length} puesto(s) fusionado(s) también ocupan otra fila: ` +
           'se recuperarán como puestos independientes las partes de la fila conservada.'
         : '';
-    if (!window.confirm(`¿Eliminar ${carril} de la cuadra ${c.id}? ` +
+    if (!window.confirm(`¿Eliminar ${nombreCarrilEspacial(proyectoRef.current.tianguis,c,carril)} de la cuadra ${referenciasCuadras(proyectoRef.current.tianguis,proyectoRef.current.cuadras).get(c.id)?.codigo ?? c.id}? ` +
         `Se eliminarán los espacios de ${afectados.length} puesto(s) en este carril.` + detalle)) return;
     actualizarCuadra(id, actual => ({
       ...actual,
@@ -3475,16 +3965,18 @@ function App() {
       puestos: puestosSinCarril(actual.puestos, carril)
     }));
     setSeleccionados([]);
-    setMensaje(`Carril ${carril} eliminado. Puedes restaurarlo vacío desde el panel.`);
+    setMensaje(`Carril ${nombreCarrilEspacial(proyectoRef.current.tianguis,c,carril)} eliminado. Puedes restaurarlo vacío desde el panel.`);
   }
 
   function restaurarCarril(id: string, carril: CarrilBase) {
+    const cuadra = proyectoRef.current.cuadras.find(c=>c.id===id);
+    if (!cuadra) return;
     actualizarCuadra(id, c => ({
       ...c,
       carrilesDesactivados: c.carrilesDesactivados.filter(x => x !== carril)
     }));
     setMenuContextual(null);
-    setMensaje(`Carril ${carril} restaurado, sin puestos.`);
+    setMensaje(`Carril ${nombreCarrilEspacial(proyectoRef.current.tianguis,cuadra,carril)} restaurado, sin puestos.`);
   }
 
   function eliminarCuadra(id: string) {
@@ -3525,6 +4017,7 @@ function App() {
       return;
     }
 
+    if (cuadraActual.puestos.some(p=>seleccionados.includes(p.id)&&tieneDatosComerciales(p)) && !window.confirm('¿Eliminar los puestos seleccionados y sus datos comerciales? Los comerciantes y categorías permanecerán registrados. Puedes deshacer esta operación.')) return;
     actualizarCuadra(
         cuadraActual.id,
         c => ({
@@ -3634,7 +4127,7 @@ function App() {
         : 'Central fusionado';
 
     const nuevo: Puesto = {
-      id: `P${++numeroPuestoRef.current}`,
+      id: nuevoUUID(),
       carril,
 
       desde: Math.min(
@@ -3679,7 +4172,7 @@ function App() {
 
     setMensaje(
         `${seleccionados.length} puestos ` +
-        `fusionados en ${nuevo.id}. ` +
+        `fusionados en ${referenciaPuestoActual(proyectoRef.current,nuevo.id)}. ` +
         'Puedes separarlos para recuperar sus divisiones.'
     );
   }
@@ -3703,6 +4196,8 @@ function App() {
     if (!fusion?.partes?.length) {
       return;
     }
+
+    if (tieneDatosComerciales(fusion)) { setMensaje('Retira los datos comerciales y activa el puesto antes de separarlo.'); return; }
 
     const originales = fusion.partes.map(
         p => ({
@@ -3769,6 +4264,42 @@ function App() {
     const nuevos: Marker[] = [];
     const limpiarGestos: (() => void)[] = [];
 
+    function vincularMenuMarcador(el: HTMLElement, abrir: (x: number, y: number) => void) {
+      let temporizador: number | undefined;
+      let toque: { x: number; y: number } | null = null;
+      const cancelar = () => {
+        if (temporizador !== undefined) window.clearTimeout(temporizador);
+        temporizador = undefined;
+        toque = null;
+      };
+      el.addEventListener('contextmenu', e => {
+        e.preventDefault(); e.stopPropagation(); cancelar();
+        if (Date.now() >= ignorarClickContextualRef.current) abrir(e.clientX, e.clientY);
+      });
+      el.addEventListener('touchstart', e => {
+        cancelar();
+        if (e.touches.length !== 1) return;
+        toque = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+        temporizador = window.setTimeout(() => {
+          if (!toque || arrastreRef.current || arrastreIrregularRef.current?.destino) return;
+          abrir(toque.x, toque.y);
+          ignorarClickContextualRef.current = Date.now() + 1000;
+          cancelar();
+        }, TIEMPO_PULSACION);
+      }, {passive: true});
+      el.addEventListener('touchmove', e => {
+        if (toque && (e.touches.length !== 1 || Math.hypot(e.touches[0].clientX - toque.x,
+            e.touches[0].clientY - toque.y) > TOL_PULSACION)) cancelar();
+      }, {passive: true});
+      el.addEventListener('touchend', cancelar);
+      el.addEventListener('touchcancel', cancelar);
+      limpiarGestos.push(cancelar);
+      return cancelar;
+    }
+    const abrirMenuCuadra = (x: number, y: number) => abrirMenuContextual({
+      x, y, cuadraId: c.id, puestoId: null, carriles: []
+    });
+
     // ---------------------------------------
     // GUÍAS ARRASTRABLES
     // ---------------------------------------
@@ -3784,7 +4315,7 @@ function App() {
 
         el.title =
             `Mover orilla ${lado.toUpperCase()}, ` +
-            `extremo ${extremo + 1}`;
+            `extremo ${extremo + 1} · clic derecho: opciones de la cuadra`;
 
         Object.assign(
             el.style,
@@ -3816,7 +4347,10 @@ function App() {
             )
             .addTo(m);
 
+        const cancelarMenu = vincularMenuMarcador(el, abrirMenuCuadra);
+        marker.on('dragstart', () => { cancelarMenu(); setMenuContextual(null); });
         marker.on('dragend', () => {
+          cancelarMenu();
           const p = marker.getLngLat();
 
           const aplicado = actualizarCuadra(
@@ -3877,7 +4411,7 @@ function App() {
           seccion(cuadra, guias, extremo)['Central A'][1];
       for (const extremo of [0, 1] as const) {
         const el = document.createElement('div');
-        el.title = `Ajustar longitud central: ${extremo === 0 ? 'inicio' : 'fin'}`;
+        el.title = `Ajustar longitud central: ${extremo === 0 ? 'inicio' : 'fin'} · clic derecho: opciones de la cuadra`;
         Object.assign(el.style, {
           width: '15px', height: '15px', borderRadius: '50%', background: '#fff',
           border: '3px solid #516FAD', boxShadow: '0 1px 4px #0005', cursor: 'grab'
@@ -3894,11 +4428,14 @@ function App() {
               !guiasValidas({ ...actual, limitesCentrales: limites }, guias)) return null;
           return limites;
         };
+        const cancelarMenu = vincularMenuMarcador(el, abrirMenuCuadra);
+        marker.on('dragstart', () => { cancelarMenu(); setMenuContextual(null); });
         marker.on('drag', () => {
           const limites = calcular(c, g);
           if (limites) marker.setLngLat(centro({ ...c, limitesCentrales: limites }, g, extremo));
         });
         marker.on('dragend', () => {
+          cancelarMenu();
           const aplicado = actualizarCuadra(c.id, actual => {
             const guias = obtenerGuias(actual, anchoRef.current);
             const limites = calcular(actual, guias);
@@ -3931,7 +4468,7 @@ function App() {
       const idPuesto = irregular.id;
       irregular.vertices.forEach((vertice, indice) => {
         const el = document.createElement('div');
-        el.title = `Vértice ${indice + 1} de ${idPuesto}: arrastra para mover, clic derecho para eliminar`;
+        el.title = `Vértice ${indice + 1} de ${referenciaPuesto(idPuesto)}: arrastra para mover, clic derecho para eliminar`;
         Object.assign(el.style, {
           width: '14px', height: '14px', borderRadius: '50%',
           background: '#fff', border: '3px solid #B94B7D',
@@ -4035,7 +4572,7 @@ function App() {
           el.textContent = '+';
 
           el.title =
-              `Agregar en ${carril}${tramo === undefined ? '' : ` · tramo ${tramo}`}`;
+              `Agregar en ${nombreCarrilEspacial(proyecto.tianguis,c,carril)}${tramo === undefined ? '' : ` · tramo ${tramo}`}`;
           el.setAttribute('aria-label', el.title);
 
           Object.assign(
@@ -4055,18 +4592,16 @@ function App() {
               }
           );
 
-          el.addEventListener('contextmenu', e => {
-            e.preventDefault();
-            e.stopPropagation();
-            abrirMenuContextual({ x: e.clientX, y: e.clientY,
-              cuadraId: c.id, puestoId: null, carriles: [carril] });
-          });
+          vincularMenuMarcador(el, (x, y) => abrirMenuContextual({
+            x, y, cuadraId: c.id, puestoId: null, carriles: [carril]
+          }));
 
           el.addEventListener(
               'click',
               e => {
                 e.preventDefault();
                 e.stopPropagation();
+                if (Date.now() < ignorarClickContextualRef.current) return;
 
                 agregarPuesto(
                     c.id,
@@ -4146,12 +4681,11 @@ function App() {
     const error = validarVerticesIrregulares(verticesNuevos);
     if (error) { setMensaje(error); return; }
     const nuevo: Puesto = {
-      id: `P${numeroPuestoRef.current + 1}`, carril: 'Irregular',
+      id: nuevoUUID(), carril: 'Irregular',
       desde: 0, hasta: 1, vertices: verticesNuevos
     };
     const aplicado = actualizarCuadra(cid, c => ({ ...c, puestos: [...c.puestos, nuevo] }));
     if (!aplicado) return;
-    numeroPuestoRef.current++;
     cuadraIrregularRef.current = null;
     verticesRef.current = [];
     setVertices([]);
@@ -4160,7 +4694,7 @@ function App() {
     setCuadraId(cid);
     setSeleccionados([nuevo.id]);
     mapaRef.current?.getCanvas().style.setProperty('cursor', '');
-    setMensaje(`Puesto irregular ${nuevo.id} creado. Arrastra sus vértices para ajustar su forma.`);
+    setMensaje(`Puesto irregular ${referenciaPuestoActual(proyectoRef.current,nuevo.id)} creado. Arrastra sus vértices para ajustar su forma.`);
   }
 
   function cambiarEstadoTianguis(id: string, estado: EstadoTianguis) {
@@ -4289,6 +4823,12 @@ function App() {
     mapaRef.current?.getCanvas().style.setProperty('cursor','crosshair');
     setMensaje(nuevoModo==='eje'?'Marca el origen y los puntos del recorrido hasta su final.':'Arrastra nodos o pulsa un segmento para insertar otro. Guarda al terminar.');
   }
+  function prolongarEje() {
+    if (modoRef.current !== 'editar-eje') return;
+    setMenuContextual(null);
+    modoRef.current='eje'; setModo('eje');
+    setMensaje('Marca puntos nuevos desde el extremo final del eje.');
+  }
   function guardarEje() {
     if (!['eje','editar-eje'].includes(modoRef.current) || !proyectoRef.current.tianguis) return;
     const v=verticesRef.current;
@@ -4341,6 +4881,16 @@ function App() {
     });
     return()=>nodos.forEach(n=>n.remove());
   },[listo,modo,vertices]);
+  function editarCallesCuadra(c: Cuadra) {
+    setMenuContextual(null);
+    const calle = window.prompt('Calle de la cuadra', c.calle ?? ejes.find(e => e.id === (c.ejeId ?? EJE_INICIAL))?.nombre ?? '');
+    if (calle === null) return;
+    const entreInicio = window.prompt('Entre calle inicial', c.entreInicio ?? '');
+    if (entreInicio === null) return;
+    const entreFin = window.prompt('Y calle final', c.entreFin ?? '');
+    if (entreFin === null) return;
+    cambiarDatosCuadra(c.id, {calle: calle.trim(), entreInicio: entreInicio.trim(), entreFin: entreFin.trim()});
+  }
   function cambiarDatosCuadra(id:string,datos:Partial<Pick<Cuadra,'ejeId'|'calle'|'entreInicio'|'entreFin'>>) {
     if(!puedeCambiarActivo())return;
     cambiarProyecto(p=>({...p,cuadras:p.cuadras.map(c=>c.id===id?{...c,...datos}:c)}),false);
@@ -4351,7 +4901,7 @@ function App() {
     if(!listo || !m || !mostrarEjes || modo!=='ninguno' || zoom<16)return;
     const etiquetas=proyecto.cuadras.map(c=>{
       const el=document.createElement('span');el.textContent=referencias.get(c.id)?.codigo??c.id;
-      Object.assign(el.style,{pointerEvents:'none',font:'bold 11px Arial',background:'#fffE',color:'#1e3a8a',border:'1px solid #bfdbfe',borderRadius:'3px',padding:'2px 4px'});
+      Object.assign(el.style,{pointerEvents:'none',font:'600 11px var(--editor-font)',background:'#fffE',color:'#1e3a8a',border:'1px solid #bfdbfe',borderRadius:'3px',padding:'2px 4px'});
       return new Marker({element:el,anchor:'bottom',offset:[0,-8]}).setLngLat(centroCuadra(c)).addTo(m);
     });return()=>etiquetas.forEach(m=>m.remove());
   },[listo,proyecto,modo,mostrarEjes,zoom]);
@@ -4572,6 +5122,7 @@ function App() {
     width: '100%',
     padding: '6px 8px',
     margin: 0,
+    fontFamily: 'inherit',
     border: 0,
     borderRadius: 4,
     background: 'transparent',
@@ -4588,6 +5139,22 @@ function App() {
     boxSizing: 'border-box' as const
   };
 
+  useEffect(() => {
+    const contenedor = contenedorRef.current;
+    if (!contenedor) return;
+    contenedor.inert = moduloAdmin !== 'mapa';
+    if (moduloAdmin !== 'mapa') mapaRef.current?.stop();
+    return () => { contenedor.inert = false; };
+  }, [moduloAdmin]);
+
+  function cambiarModuloAdmin(modulo: ModuloAdmin) {
+    if (modoRef.current !== 'ninguno' || formularioAbierto || arrastreRef.current || arrastreIrregularRef.current || grupoRef.current) return;
+    setMenuContextual(null);
+    cerrarSelectorTianguis();
+    moduloAdminRef.current = modulo;
+    setModuloAdmin(modulo);
+  }
+
   return (
       <div className="app">
         <div
@@ -4595,8 +5162,15 @@ function App() {
             className="map-container"
         />
 
-        <aside className="panel-laboratorio">
+        {moduloAdmin !== 'mapa' && <div className="fondo-modulo-admin" aria-hidden="true" />}
+        <aside className={`panel-laboratorio${moduloAdmin !== 'mapa' ? ' panel-catalogo' : ''}`}>
           <h2>Marchantitos</h2>
+          <nav className="navegacion-admin" aria-label="Módulos de administración">
+            <button type="button" aria-pressed={moduloAdmin === 'mapa'} disabled={modo !== 'ninguno' || formularioAbierto} onClick={() => cambiarModuloAdmin('mapa')}>Mapa</button>
+            <button type="button" aria-pressed={moduloAdmin === 'categorias'} disabled={modo !== 'ninguno' || formularioAbierto} onClick={() => cambiarModuloAdmin('categorias')}>Categorías</button>
+            <button type="button" aria-pressed={moduloAdmin === 'comerciantes'} disabled={modo !== 'ninguno' || formularioAbierto} onClick={() => cambiarModuloAdmin('comerciantes')}>Comerciantes</button>
+          </nav>
+          <div hidden={moduloAdmin !== 'mapa'}>
           <p>Editor de tianguis y puestos</p>
           <div style={{ display: 'flex', gap: 8 }}>
             <button type="button" style={{ flex: 1 }}
@@ -4613,7 +5187,7 @@ function App() {
             </button>
           </div>
 
-          <h4>1. Tianguis ({todosTianguis.length})</h4>
+          <SeccionPanel titulo={`Tianguis (${todosTianguis.length})`} inicial activa={modo === 'perimetro' || modo === 'editar-perimetro'}>
           <label htmlFor="filtro-dia">Visualizar por día</label>
           <select id="filtro-dia" style={inputStyle} value={filtroDia}
               disabled={bloquearCambio} onChange={e => { cerrarSelectorTianguis(); cambiarFiltroDia(e.target.value as FiltroDia); }}>
@@ -4754,10 +5328,8 @@ function App() {
               </>
           )}
 
-          <hr />
-
-          {proyecto.tianguis && <section>
-            <h4>2. Ejes comerciales ({ejes.length})</h4>
+          </SeccionPanel>
+          {proyecto.tianguis && <SeccionPanel titulo="Ejes comerciales" activa={modo === 'eje' || modo === 'editar-eje'}>
             <label htmlFor="eje-activo">Eje activo para nuevas cuadras</label>
             <div style={{display:'flex',gap:5,alignItems:'center'}}>
               <select id="eje-activo" style={{flex:1,minWidth:0}} disabled={bloquearCambio} value={ejeActivo?.id ?? ''} onChange={e=>{ejeSeleccionadoRef.current=e.target.value;setEjeSeleccionado(e.target.value);}}>
@@ -4774,14 +5346,11 @@ function App() {
               <label>Nombre del eje / calle</label><input style={inputStyle} value={nombreEje} onChange={e=>setNombreEje(e.target.value)} placeholder="Nombre de la calle"/>
               <p className="nota">{vertices.length} vértices. {modo==='eje'?'Marca desde el origen hacia el final.':'Arrastra nodos o pulsa un segmento para insertar un vértice.'}</p>
               {modo==='eje' && <button disabled={!vertices.length} onClick={quitarUltimoVertice}>Quitar último vértice</button>}
-              {modo==='editar-eje' && <><button onClick={()=>modificarVerticesEje([...verticesRef.current].reverse())}>Invertir sentido</button><button onClick={()=>{modoRef.current='eje';setModo('eje');setMensaje('Marca puntos nuevos desde el extremo final del eje.');}}>Prolongar desde el final</button></>}
+              {modo==='editar-eje' && <><button onClick={()=>modificarVerticesEje([...verticesRef.current].reverse())}>Invertir sentido</button><button onClick={prolongarEje}>Prolongar desde el final</button></>}
               <button disabled={vertices.length<2} onClick={guardarEje}>Guardar eje</button><button onClick={cancelarDibujo}>Cancelar</button>
             </div>}
-          </section>}
-          <hr/>
-          <h4>
-            Cuadras ({proyecto.cuadras.length})
-          </h4>
+          </SeccionPanel>}
+          <SeccionPanel titulo="Cuadras" activa={modo === 'cuadra' || modo === 'irregular'}>
 
           <button
               disabled={
@@ -4844,13 +5413,10 @@ function App() {
               </>
           )}
 
+          </SeccionPanel>
           {cuadraActual && modo === 'ninguno' && !formularioAbierto && (
               <>
-                <hr />
-
-                <h4>
-                  3. Configuración de {referenciaCuadra(cuadraActual)}
-                </h4>
+                <SeccionPanel titulo={`Configuración de ${referenciaCuadra(cuadraActual)}`}>
 
                 <button disabled={modo !== 'ninguno' || formularioAbierto}
                     style={{ color: '#B42318' }} onClick={() => eliminarCuadra(cuadraActual.id)}>
@@ -4862,19 +5428,19 @@ function App() {
                   {ejes.map(e=><option key={e.id} value={e.id}>{e.codigo} — {e.nombre || 'Sin nombre'}</option>)}
                 </select>
                 {referencias.get(cuadraActual.id)?.fuera && <p className="nota">⚠ Centro de la cuadra más allá de los extremos del eje. Conserva su asociación; amplía el trazado si es necesario.</p>}
-                <button onClick={()=>{const c=cuadraActual; const calle=window.prompt('Calle de la cuadra',c.calle??ejes.find(e=>e.id===(c.ejeId??EJE_INICIAL))?.nombre??''); if(calle===null)return; const entreInicio=window.prompt('Entre calle inicial',c.entreInicio??'');if(entreInicio===null)return;const entreFin=window.prompt('Y calle final',c.entreFin??'');if(entreFin===null)return;cambiarDatosCuadra(c.id,{calle:calle.trim(),entreInicio:entreInicio.trim(),entreFin:entreFin.trim()});}}>Editar calle y entrecalles</button>
+                <button onClick={()=>editarCallesCuadra(cuadraActual)}>Editar calle y entrecalles</button>
                 {!!(cuadraActual.calle||cuadraActual.entreInicio||cuadraActual.entreFin) && <p className="nota">{cuadraActual.calle} · {cuadraActual.entreInicio} / {cuadraActual.entreFin}</p>}
                 <label>
                   Perimetrales:
                   {' '}
-                  {cuadraActual.anchoPerimetral.toFixed(1)}
+                  {Number(cuadraActual.anchoPerimetral.toFixed(3))}
                 </label>
 
                 <input
                     type="range"
                     min="0.4"
-                    max="3"
-                    step="0.1"
+                    max="3.5"
+                    step="0.01"
                     value={cuadraActual.anchoPerimetral}
                     onPointerDown={() => comenzarGrupo('slider')}
                     onChange={e =>
@@ -4937,7 +5503,8 @@ function App() {
                   los dos azules pequeños ajustan la longitud de las filas centrales.
                 </p>
 
-                <h4>4. Filas centrales</h4>
+                </SeccionPanel>
+                <SeccionPanel titulo="Filas centrales">
 
                 <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <input type="radio" name={`modo-${cuadraActual.id}`}
@@ -4986,9 +5553,8 @@ function App() {
                   Fila central sencilla (ancho completo)
                 </label>
 
-                <hr />
-
-                <h4>5. Agregar puestos</h4>
+                </SeccionPanel>
+                <SeccionPanel titulo="Agregar puestos">
                 <button disabled={!listo || modo !== 'ninguno' || formularioAbierto}
                     onClick={() => comenzarPuestoIrregular(cuadraActual.id)}>
                   + Dibujar puesto irregular
@@ -5022,12 +5588,8 @@ function App() {
                                 fontSize: 12
                               }}
                           >
-                    {carril}
-                            {carrilesDe(cuadraActual).includes(carril)
-                                ? ` (${cuadraActual.puestos.filter(
-                                    p => piezasOcupando(p, carril).length > 0
-                                  ).length})`
-                                : ' (eliminado)'}
+                    {nombreCarrilEspacial(proyecto.tianguis,cuadraActual,carril)}
+                            {!carrilesDe(cuadraActual).includes(carril) && ' (eliminado)'}
                   </span>
 
                           {carrilesDe(cuadraActual).includes(carril) ? (
@@ -5049,9 +5611,10 @@ function App() {
                     )
                 )}
 
-                <hr />
-
-                <h4>6. Seleccionar y fusionar</h4>
+                </SeccionPanel>
+                <SeccionPanel titulo="Selección y fusión">
+                <p className="nota">Referencias espaciales calculadas según eje, cuadra y carril. A/B indican izquierda/derecha en el sentido del eje; los códigos pueden cambiar sin modificar el UUID.</p>
+                {referencias.get(cuadraActual.id)?.provisional && <p className="nota">Numeración provisional: traza el eje para definir su sentido.</p>}
 
                 <p className="nota">
                   Clic derecho o pulsación prolongada sobre un puesto o carril
@@ -5088,10 +5651,11 @@ function App() {
                       overflowY: 'auto'
                     }}
                 >
-                  {cuadraActual.puestos.map(
+                  {[...cuadraActual.puestos].sort((a,b)=>referenciaPuesto(a.id).localeCompare(referenciaPuesto(b.id),'es',{numeric:true})).map(
                       p => (
                           <button
                               key={p.id}
+                              title={`UUID interno: ${p.id}`}
                               onClick={e =>
                                   seleccionarRef.current(
                                       p.id,
@@ -5111,7 +5675,7 @@ function App() {
                             {seleccionados.includes(p.id)
                                 ? '✓ '
                                 : ''}
-                            {p.id} · {p.carril}
+                            {referenciaPuesto(p.id)} · {nombreCarrilEspacial(proyecto.tianguis,cuadraActual,p.carril)}
                             {p.partes ? ' (fusionado)' : ''}
                           </button>
                       )
@@ -5190,12 +5754,18 @@ function App() {
                   de un puesto fusionado,
                   primero sepáralo.
                 </p>
+                </SeccionPanel>
               </>
           )}
+          <SeccionPanel titulo="Vista del mapa">
+          <label htmlFor="modo-color-puestos">Color de los puestos</label>
+          <select id="modo-color-puestos" style={inputStyle} value={modoColor} onChange={e => setModoColor(e.target.value as ModoColorPuestos)}>
+            <option value="categorias">Por categoría comercial</option>
+            <option value="carriles">Por carril (edición)</option>
+          </select>
+          {modoColor === 'categorias' && <p className="leyenda-neutra"><span className="catalogo-muestra" style={{backgroundColor: COLOR_SIN_CATEGORIA}}/>Sin categoría</p>}
+          <p className="leyenda-neutra"><span className="catalogo-muestra muestra-inactiva"/>Puesto inactivo</p>
 
-          <hr />
-
-          <h4>Mapa</h4>
 
           <label>Pitch: {pitch}°</label>
 
@@ -5258,21 +5828,21 @@ function App() {
               }}
           />
 
+          </SeccionPanel>
           <p className="nota">
-            {proyecto.cuadras.length}
-            {' cuadras · '}
-            {totalPuestos}
-            {' puestos. '}
             Guardado local automático.
           </p>
 
           <p className="mensaje">
             {mensaje}
           </p>
+          </div>
+          <div hidden={moduloAdmin !== 'categorias'}><CatalogoCategorias inicial={catalogoInicial} categorias={categorias} setCategorias={setCategorias} enUso={id=>catalogoReferenciado('categoriaId',id)}/></div>
+          <div hidden={moduloAdmin !== 'comerciantes'}><CatalogoComerciantes inicial={comerciantesInicial} registro={registroComerciantes} setRegistro={setRegistroComerciantes} asignaciones={asignaciones} enUso={id=>catalogoReferenciado('comercianteId',id)}/></div>
         </aside>
 
         {/* MENÚ CONTEXTUAL DEL EDITOR */}
-        {menuContextual && ((menuContextual.verticeEje && modo==='editar-eje') || (!!menuContextual.ejeId && modo==='ninguno') || (menuContextual.perimetro && modo === 'editar-perimetro') || !!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
+        {menuContextual && ((menuContextual.verticeEje && (modo==='editar-eje' || modo==='eje')) || (!!menuContextual.ejeId && modo==='ninguno') || (menuContextual.perimetro && modo === 'editar-perimetro') || !!menuContextual.tianguisIds?.length || cuadraActual?.id === menuContextual.cuadraId) && (
             <div
                 ref={menuRef}
                 className="menu-contextual-editor"
@@ -5294,15 +5864,25 @@ function App() {
                   background: '#fff',
                   color: '#222',
                   border: '1px solid #D1D5DB',
-                  borderRadius: 8,
-                  boxShadow: '0 5px 20px #0003',
+                  borderRadius: 12,
+                  boxShadow: '0 8px 28px #152b2522',
                   fontSize: 13,
+                  fontFamily: 'var(--editor-font)',
                   outline: 'none'
                 }}
             >
               {menuContextual.verticeEje ? (<>
+                <div style={{padding:'5px 8px',fontWeight:600}}>{modo==='eje'?'Trazando eje':'Editando eje'}{nombreEje.trim() ? ` · ${nombreEje.trim()}` : ''}</div>
                 {menuContextual.vertice!==undefined && <button style={estiloOpcionMenu} disabled={vertices.length<=2} onClick={()=>operarVerticeEje(menuContextual,'quitar')}>Eliminar vértice</button>}
                 {menuContextual.insercion && <button style={estiloOpcionMenu} onClick={()=>operarVerticeEje(menuContextual,'insertar')}>Insertar vértice</button>}
+                {modo==='editar-eje' && <>
+                  <button style={estiloOpcionMenu} onClick={()=>modificarVerticesEje([...verticesRef.current].reverse())}>Invertir sentido</button>
+                  <button style={estiloOpcionMenu} onClick={prolongarEje}>Prolongar desde el final</button>
+                </>}
+                {modo==='eje' && <button style={estiloOpcionMenu} disabled={!vertices.length} onClick={()=>{quitarUltimoVertice();setMenuContextual(null);}}>Quitar último vértice</button>}
+                <hr style={{border:0,borderTop:'1px solid #E5E7EB'}} />
+                <button style={{...estiloOpcionMenu,color:'#16876B',fontWeight:600}} disabled={vertices.length<2} onClick={guardarEje}>Guardar eje</button>
+                <button style={estiloOpcionMenu} onClick={cancelarDibujo}>Cancelar edición</button>
               </>) : menuContextual.ejeId ? (()=>{
                 const eje=ejes.find(e=>e.id===menuContextual.ejeId); if(!eje)return null;
                 return <><div style={{padding:'5px 8px',fontWeight:600}}>Eje {eje.codigo} · {eje.nombre || 'Sin nombre'}</div>
@@ -5352,14 +5932,15 @@ function App() {
               ) : cuadraActual ? (<>
               <div style={{ padding: '7px 9px', fontWeight: 600, color: '#475569' }}>
                 {menuContextual.vertice !== undefined
-                    ? `Vértice ${menuContextual.vertice + 1} · ${menuContextual.puestoId}`
+                    ? `Vértice ${menuContextual.vertice + 1} · ${referenciaPuestoCorta(menuContextual.puestoId ?? '')}`
                     : menuContextual.puestoId
                     ? (seleccionados.length > 1
                         ? `${seleccionados.length} puestos seleccionados`
-                        : `Puesto ${menuContextual.puestoId}`)
-                    : (menuContextual.carriles.join(' / ') || 'Cuadra')}
-                {' · '}{referenciaCuadra(cuadraActual)}
+                        : `Puesto ${referenciaPuestoCorta(menuContextual.puestoId)}`)
+                    : (menuContextual.carriles.map(c=>nombreCarrilEspacial(proyecto.tianguis,cuadraActual,c)).join(' / ') || 'Cuadra')}
+                {!menuContextual.puestoId && <> · {referenciaCuadra(cuadraActual)}</>}
               </div>
+
               {menuContextual.vertice !== undefined ? (
                   <>
                     <button style={{ ...estiloOpcionMenu, color: '#B42318',
@@ -5373,6 +5954,12 @@ function App() {
                         <div style={{ padding: '4px 9px', color: '#64748b', fontSize: 12 }}>Mínimo tres vértices.</div>}
                   </>
               ) : (<>
+              {menuContextual.puestoId ? (<>
+              {seleccionados.length === 1 && <button style={estiloOpcionMenu} onClick={() => {
+                setFocoComerciante(false); setFichaPuestoId(menuContextual.puestoId); setMenuContextual(null);
+              }}>Ficha del puesto</button>}
+              {seleccionados.length === 1 && puestosElegidos[0] && <button style={estiloOpcionMenu} onClick={()=>{setFocoComerciante(true); setFichaPuestoId(menuContextual.puestoId); setMenuContextual(null);}}>{puestosElegidos[0].comercianteId?'Cambiar comerciante':'Asignar comerciante'}</button>}
+              {seleccionados.length === 1 && puestosElegidos[0] && <button style={estiloOpcionMenu} onClick={()=>alternarPuesto(menuContextual.cuadraId, puestosElegidos[0].id)}>{puestoActivo(puestosElegidos[0])?'Desactivar puesto':'Activar puesto'}</button>}
               {menuContextual.insercion && seleccionados.length === 1 && puestosElegidos[0]?.carril === 'Irregular' && (
                   <button style={estiloOpcionMenu}
                       onClick={() => aplicarEdicionVertice(menuContextual, 'insertar')}>
@@ -5400,7 +5987,7 @@ function App() {
                     Eliminar {seleccionados.length === 1 ? 'puesto' : `${seleccionados.length} puestos`}
                   </button>
               )}
-              {menuContextual.puestoId && <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />}
+              </>) : menuContextual.carriles.length > 0 ? (<>
               {menuContextual.carriles.map(carril => (
                   <div key={carril}>
                     <button style={estiloOpcionMenu}
@@ -5408,16 +5995,17 @@ function App() {
                           agregarPuesto(menuContextual.cuadraId, carril);
                           setMenuContextual(null);
                         }}>
-                      Agregar puesto · {carril}
+                      Agregar puesto · {nombreCarrilEspacial(proyecto.tianguis,cuadraActual,carril)}
                     </button>
                     <button style={{ ...estiloOpcionMenu, color: '#B42318' }}
                         onClick={() => eliminarCarril(menuContextual.cuadraId, carril)}>
-                      Eliminar carril · {carril}
+                      Eliminar carril · {nombreCarrilEspacial(proyecto.tianguis,cuadraActual,carril)}
                     </button>
                   </div>
               ))}
-              <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
-              <label style={{display:'block',padding:'4px 8px',color:'#475569'}}>Cambiar cuadra de eje</label>
+              </>) : (<>
+              <button style={estiloOpcionMenu} onClick={() => editarCallesCuadra(cuadraActual)}>Editar calle y entrecalles</button>
+              <label style={{display:'block',padding:'4px 8px',color:'#475569'}}>Cambiar de eje comercial</label>
               <select style={{width:'100%',padding:5,boxSizing:'border-box'}} value={cuadraActual.ejeId ?? EJE_INICIAL}
                   onChange={e=>{cambiarDatosCuadra(cuadraActual.id,{ejeId:e.target.value});setMenuContextual(null);}}>
                 {ejes.map(e=><option key={e.id} value={e.id}>{e.codigo} — {e.nombre || 'Sin nombre'}</option>)}
@@ -5431,12 +6019,59 @@ function App() {
                 Eliminar cuadra completa
               </button>
               </>)}
+              </>)}
               </>) : null}
               <hr style={{ border: 0, borderTop: '1px solid #E5E7EB' }} />
               <button style={estiloOpcionMenu} onClick={() => setMenuContextual(null)}>
                 Cerrar menú
               </button>
             </div>
+        )}
+
+        {/* FICHA DEL PUESTO: información espacial, ampliable con los catálogos comerciales. */}
+        {puestoFicha && cuadraFicha && (
+          <dialog className="ficha-puesto-dialog" ref={fichaDialogRef} aria-labelledby="titulo-ficha-puesto"
+              onClose={() => setFichaPuestoId(null)}
+              style={{padding: 0, width: 440, maxWidth: 'calc(100vw - 32px)', maxHeight: 'calc(100vh - 32px)',
+                border: '1px solid #D1D5DB', borderRadius: 10, boxShadow: '0 12px 36px #0003',
+                background: '#fff', color: '#222', fontFamily: 'var(--editor-font)', fontSize: 14}}>
+            <div style={{padding: 18}}>
+              <div style={{display: 'flex', alignItems: 'start', justifyContent: 'space-between', gap: 12}}>
+                <div>
+                  <h2 id="titulo-ficha-puesto" style={{margin: '0 0 5px', fontSize: 18}}>Ficha del puesto</h2>
+                  <div style={{fontWeight: 600, color: '#1e3a8a', overflowWrap: 'anywhere'}}>{referenciaPuesto(puestoFicha.id)}</div>
+                </div>
+                <button type="button" aria-label="Cerrar ficha" onClick={() => fichaDialogRef.current?.close()}
+                    style={{...estiloOpcionMenu, width: 'auto', fontSize: 20, lineHeight: 1}}>×</button>
+              </div>
+              <hr style={{border: 0, borderTop: '1px solid #E5E7EB', margin: '14px 0'}} />
+              <h3 style={{margin: '0 0 12px', fontSize: 14}}>Ubicación</h3>
+              <dl style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '12px 16px', margin: 0}}>
+                {[
+                  ['Tianguis', proyecto.tianguis?.nombre || 'Sin nombre'],
+                  ['Eje', ejeFicha ? `${ejeFicha.codigo}${ejeFicha.nombre ? ` — ${ejeFicha.nombre}` : ''}` : 'Sin eje'],
+                  ['Cuadra', referenciaCuadra(cuadraFicha)],
+                  ['Carril', nombreCarrilEspacial(proyecto.tianguis, cuadraFicha, puestoFicha.carril)],
+                  ['Calle', cuadraFicha.calle || ejeFicha?.nombre || 'Sin registrar'],
+                  ['Entrecalles', [cuadraFicha.entreInicio, cuadraFicha.entreFin].filter(Boolean).join(' / ') || 'Sin registrar'],
+                  ['Estado', puestoActivo(puestoFicha) ? 'Activo' : 'Inactivo'],
+                  ['Tipo de puesto', puestoFicha.carril === 'Irregular' ? 'Irregular' : puestoFicha.partes?.length ? 'Fusionado' : 'Regular'],
+                ].map(([etiqueta, valor]) => <div key={etiqueta} style={{minWidth: 0}}>
+                  <dt style={{fontSize: 11, color: '#64748B', marginBottom: 3}}>{etiqueta}</dt>
+                  <dd style={{margin: 0, overflowWrap: 'anywhere'}}>{valor}</dd>
+                </div>)}
+              </dl>
+              <hr style={{border: 0, borderTop: '1px solid #E5E7EB', margin: '14px 0'}} />
+              <details style={{fontSize: 12, color: '#64748B'}}>
+                <summary style={{cursor: 'pointer'}}>Identificador interno</summary>
+                <div style={{overflowWrap: 'anywhere', userSelect: 'text', marginTop: 7}}>{puestoFicha.id}</div>
+              </details>
+              {proyecto.tianguis && <FormularioComercialPuesto key={puestoFicha.id} puesto={puestoFicha} tianguis={proyecto.tianguis}
+                categorias={categorias} comerciantes={registroComerciantes.datos} errorCatalogos={!!(catalogoInicial.error || comerciantesInicial.error)}
+                guardar={datos=>{if(!guardarDatosPuesto(cuadraFicha.id,puestoFicha.id,datos))return false; fichaDialogRef.current?.close(); return true;}}
+                cancelar={()=>fichaDialogRef.current?.close()}/> }
+            </div>
+          </dialog>
         )}
 
         {/* FORMULARIO DEL TIANGUIS */}
