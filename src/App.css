@@ -241,7 +241,7 @@
 .ficha-comercial { display: grid; gap: 7px; margin-top: 16px; color: #26332f; }
 .ficha-comercial h3 { margin: 12px 0 2px; font-size: 14px; border-top: 1px solid #e5ebe8; padding-top: 12px; }
 .ficha-comercial label { font-size: 13px; font-weight: 500; }
-.ficha-comercial input:not([type="checkbox"]), .ficha-comercial textarea, .ficha-comercial select { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; font-size: 13px; color: #26332f; border: 1px solid #dbe4de; border-radius: 7px; padding: 8px; background: #fff; }
+.ficha-comercial input:not([type="checkbox"]):not([type="radio"]), .ficha-comercial textarea, .ficha-comercial select { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; font-size: 13px; color: #26332f; border: 1px solid #dbe4de; border-radius: 7px; padding: 8px; background: #fff; }
 .ficha-comercial textarea { resize: vertical; }
 .ficha-comercial .nota { margin: 0; font-size: 11px; color: #64748b; line-height: 1.45; }
 .ficha-horario { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
@@ -264,3 +264,82 @@
 .asignacion-fila { display: grid; gap: 3px; padding: 7px 0; border-bottom: 1px solid #e5ebe8; overflow-wrap: anywhere; }
 .asignacion-fila small { color: #64748b; }
 .muestra-inactiva { background: repeating-linear-gradient(135deg,#b4bcc5 0px,#b4bcc5 3px,#64748b 3px,#64748b 4px); opacity: .7; }
+
+/* Etiquetas editables, sugerencias y vista previa comercial. */
+.ficha-etiquetas {display:flex; flex-wrap:wrap; gap:5px;}
+.ficha-etiqueta {display:inline-flex; align-items:center; gap:5px; max-width:100%; overflow-wrap:anywhere; font-size:12px; border-radius:6px; padding:3px 7px; background:#eaf1ed; color:#275443;}
+.ficha-comercial .ficha-etiqueta button {border:0; padding:0 4px; background:transparent; font-size:16px; line-height:1.3;}
+.ficha-agregar {display:flex; gap:6px; align-items:center;}
+.ficha-agregar input {flex:1; min-width:0;}
+.ficha-agregar button {flex:none; white-space:nowrap;}
+.ficha-sugerencias {padding:6px; border:1px solid #e0e7e3; border-radius:7px;}
+.ficha-vista-previa {border:1px solid #e0e7e3; padding:10px; border-radius:8px; font-size:13px;}
+.ficha-vista-previa summary {cursor:pointer; font-weight:600;}
+.mini-ficha-visitante {display:grid; gap:5px; margin:9px 0; padding:10px; border:1px solid #e0e7e3; border-radius:8px; overflow-wrap:anywhere;}
+.mini-ficha-cabecera,.menu-puesto-categoria {display:flex; gap:6px; align-items:center;}
+.mini-ficha-cerrado {background-image:repeating-linear-gradient(135deg,transparent 0px,transparent 4px,#475569 4px,#475569 5px);opacity:.6;}
+.mini-estado.abierto {color:#17634e;}.mini-estado.cerrado {color:#805916;}
+.menu-puesto-categoria,.menu-puesto-referencia {font-size:12px; font-weight:400; margin-top:4px; overflow-wrap:anywhere;}
+.menu-puesto-categoria .catalogo-muestra {width:12px;height:12px;}
+
+/* Traslado de puestos: diálogo independiente de la ficha comercial. */
+.traslado-dialog {box-sizing:border-box;width:440px;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);padding:18px;border:1px solid #dbe4de;border-radius:12px;background:#fff;color:#26332f;font:14px var(--editor-font);box-shadow:0 12px 36px #0003;}
+.traslado-dialog h2 {font-size:18px;margin:0 0 12px;}
+.traslado-origen,.traslado-resumen {display:grid;gap:4px;padding:10px;background:#f0f5f2;border:1px solid #e0e7e3;border-radius:8px;overflow-wrap:anywhere;}
+.traslado-origen small,.traslado-resumen small {font-size:12px;color:#64748b;line-height:1.4;}
+.traslado-dialog input[type="radio"] {accent-color:#287f68;flex:none;}
+.traslado-dialog .ficha-comercial {margin-top:10px;}
+.traslado-resumen {font-size:12px;margin-top:8px;}
+
+/* Fichas comerciales compartidas y secciones plegables. */
+.campos-comerciales,.ficha-seccion-cuerpo {display:grid;gap:7px;min-width:0;}
+.ficha-secciones {gap:6px;margin-top:10px;}
+.ficha-seccion {border:1px solid #e0e7e3;border-radius:9px;min-width:0;padding:0;background:#fff;}
+.ficha-seccion>summary {display:flex;flex-direction:column;gap:3px;cursor:pointer;position:relative;padding:11px 30px 11px 11px;list-style:none;overflow-wrap:anywhere;}
+.ficha-seccion>summary::-webkit-details-marker {display:none;}
+.ficha-seccion>summary::after {content:'›';position:absolute;right:12px;top:12px;font-size:20px;line-height:1;color:#61736b;transform:rotate(90deg);}
+.ficha-seccion[open]>summary::after {transform:rotate(-90deg);}
+.ficha-seccion>summary small {font-size:11px;font-weight:400;color:#61736b;}
+.ficha-seccion[open]>summary {border-bottom:1px solid #e7ece9;}
+.ficha-seccion-cuerpo {padding:11px;}
+.ficha-perfil-heredado {display:grid;gap:6px;background:#f1f6f3;border-radius:8px;padding:11px;overflow-wrap:anywhere;font-size:12px;}
+.ficha-cabecera-fija {position:sticky;top:0;background:white;padding:10px 0;z-index:2;border-bottom:1px solid #e7ece9;}
+.ficha-puesto-dialog .ficha-pie {position:sticky;bottom:0;z-index:2;background:white;padding:8px 0 12px;border-top:1px solid #e7ece9;}
+.ficha-pie .ficha-acciones {margin:0;}
+.ficha-pie .ficha-acciones button {flex:1;}
+.panel-laboratorio .editor-comerciante .ficha-etiqueta button {width:auto;display:inline;margin:0;}
+.panel-laboratorio .editor-comerciante .ficha-agregar button {width:auto;margin:0;}
+.panel-laboratorio .editor-comerciante label {margin:3px 0 0;}
+.editor-comerciante .ficha-pie {margin-top:4px;}
+
+.panel-laboratorio .editor-comerciante label.ficha-check {display:flex;align-items:center;}
+
+/* Selector compacto y horarios comerciales. */
+.selector-comerciante {display:grid;gap:5px;min-width:0;}
+.ficha-comercial .selector-comerciante-boton {display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;width:100%;}
+.selector-comerciante-boton span:first-child {min-width:0;overflow-wrap:anywhere;}
+.selector-comerciante-desplegado {display:grid;gap:6px;padding:6px;border:1px solid #dbe4de;border-radius:8px;background:#fff;}
+.selector-comerciante-lista {max-height:180px;overflow-y:auto;overscroll-behavior:contain;}
+.ficha-fuentes-horario {display:grid;gap:7px;border:0;padding:0;margin:3px 0;min-width:0;}
+.ficha-fuentes-horario legend {font-size:13px;font-weight:500;margin-bottom:7px;}
+.ficha-comercial .ficha-fuentes-horario input[type="radio"] {accent-color:#287f68;flex:none;width:auto;padding:0;margin:0;}
+.ficha-fuentes-horario label:has(input:disabled) {color:#87938e;}
+.panel-laboratorio .catalogo-orden {display:flex;align-items:center;gap:8px;margin:6px 0 9px;font-size:12px;color:#64748b;}
+.panel-laboratorio .catalogo-orden select {flex:1;min-width:0;width:auto;font:inherit;padding:6px;}
+.catalogo-lista-comerciantes {max-height:min(420px,48vh);overflow-y:auto;overscroll-behavior:contain;padding-right:4px;}
+.asignaciones-lista {max-height:160px;overflow-y:auto;overscroll-behavior:contain;padding-right:4px;}
+.catalogo-lista-comerciantes .ficha-color .catalogo-muestra {width:10px;height:10px;border-radius:3px;}
+
+/* Arrastre de puestos: controles sin interferencias y representación flotante. */
+.arrastrando-puesto .maplibregl-marker,
+.arrastrando-puesto .maplibregl-marker * { pointer-events: none !important; }
+.arrastrando-puesto .control-edicion-mapa { visibility: hidden; }
+.fantasma-puesto { position: absolute; z-index: 5; pointer-events: none; overflow: visible; opacity: .90; will-change: transform; filter: drop-shadow(0 3px 4px #173e5755); }
+.fantasma-puesto.destino-invalido { opacity: .55; }
+/* Evita que las reglas de campos de texto ensanchen los botones radio. */
+.traslado-dialog { overflow-x: hidden; overflow-y: auto; }
+.traslado-dialog .ficha-comercial { min-width: 0; grid-template-columns: minmax(0,1fr); }
+.traslado-dialog .ficha-check { min-width: 0; align-items: flex-start; line-height: 1.45; padding: 4px 0; overflow-wrap: anywhere; }
+.traslado-dialog .ficha-check input[type="radio"],
+.traslado-dialog .ficha-check input[type="checkbox"] { flex: 0 0 16px; width: 16px; height: 16px; min-width: 16px; padding: 0; margin: 2px 0 0; accent-color: #287f68; }
+.traslado-dialog .ficha-acciones { flex-wrap: wrap; }
