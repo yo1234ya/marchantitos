@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "@turf/turf": "^7.4.0",
     "maplibre-gl": "^6.15.0",
     "react": "^19.3.1",
