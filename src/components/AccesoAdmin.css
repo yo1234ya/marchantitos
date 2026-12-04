@@ -1,0 +1,160 @@
+.acceso-admin {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    overflow-y: auto;
+    box-sizing: border-box;
+    background: #f1f5f3;
+    color: #26332f;
+    font-family: Inter, system-ui, sans-serif;
+}
+
+.acceso-tarjeta {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 390px;
+    padding: 32px;
+    background: #ffffff;
+    border: 1px solid #e0e7e3;
+    border-radius: 18px;
+    box-shadow: 0 12px 40px #233a3012;
+    text-align: left;
+}
+
+.acceso-identidad {
+    text-align: center;
+    margin-bottom: 28px;
+}
+
+.acceso-identidad h1 {
+    margin: 0;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -1px;
+    color: #287f68;
+}
+
+.acceso-identidad p {
+    margin: 5px 0;
+    color: #64748b;
+    font-size: 14px;
+}
+
+.acceso-tarjeta h2 {
+    margin: 0 0 20px;
+    font-size: 20px;
+}
+
+.acceso-tarjeta form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.acceso-tarjeta label {
+    font-size: 13px;
+    font-weight: 500;
+}
+
+.acceso-tarjeta input:not([type="checkbox"]) {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 12px;
+    margin-bottom: 6px;
+    border: 1px solid #d5dfd9;
+    border-radius: 8px;
+    background: white;
+    color: #26332f;
+    font: inherit;
+    font-size: 14px;
+}
+
+.acceso-tarjeta input:focus {
+    outline: 2px solid #287f68;
+    outline-offset: 1px;
+}
+
+.acceso-mostrar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #64748b;
+}
+
+.acceso-mostrar input {
+    accent-color: #287f68;
+}
+
+.acceso-tarjeta button {
+    width: 100%;
+    padding: 12px;
+    margin-top: 10px;
+    border: none;
+    border-radius: 8px;
+    background: #287f68;
+    color: white;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 150ms ease;
+}
+
+.acceso-tarjeta button:hover:not(:disabled) {
+    background: #206650;
+}
+
+.acceso-tarjeta button:disabled {
+    opacity: 0.6;
+    cursor: wait;
+}
+
+.acceso-error {
+    padding: 10px;
+    background: #fef2f2;
+    color: #b42318;
+    border-radius: 6px;
+    font-size: 13px;
+}
+
+.acceso-nota {
+    margin: 24px 0 0;
+    text-align: center;
+    color: #64748b;
+    font-size: 12px;
+}
+
+.sesion-admin {
+    position: fixed;
+    top: 14px;
+    right: 56px;
+    z-index: 11;
+}
+
+.sesion-admin button {
+    padding: 8px 14px;
+    border: 1px solid #e0e7e3;
+    border-radius: 8px;
+    background: white;
+    color: #26332f;
+    font-size: 12px;
+    cursor: pointer;
+    box-shadow: 0 2px 8px #0001;
+}
+
+.sesion-admin button:hover {
+    background: #edf3ef;
+}
+
+.sesion-admin button:disabled {
+    opacity: 0.6;
+    cursor: wait;
+}
+
+@media (max-width: 480px) {
+    .acceso-tarjeta {
+        padding: 24px;
+    }
+}

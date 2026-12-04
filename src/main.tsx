@@ -2,11 +2,14 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import AccesoAdmin from './components/AccesoAdmin';
 
 ReactDOM.createRoot(
     document.getElementById('root')!
 ).render(
     <React.StrictMode>
-        <App />
+        <AccesoAdmin>
+            <App />
+        </AccesoAdmin>
     </React.StrictMode>
 );
