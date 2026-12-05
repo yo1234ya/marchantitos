@@ -1,0 +1,210 @@
+.vista-visitante {
+  display: grid;
+  grid-template-columns: minmax(245px, 300px) minmax(0, 1fr);
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  color: #25352f;
+  background: #f7f9f7;
+  --editor-font: Inter, system-ui, sans-serif;
+  font-family: var(--editor-font);
+}
+
+.visitante-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  overflow: auto;
+  border-right: 1px solid #dbe5de;
+}
+
+.visitante-panel h1,
+.visitante-panel h2,
+.visitante-panel p {
+  margin: 0;
+}
+
+.visitante-panel h1 { font-size: 24px; }
+.visitante-panel h2 { font-size: 16px; }
+.visitante-panel p { font-size: 14px; line-height: 1.5; }
+
+.visitante-filtros,
+.visitante-encabezado {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.visitante-filtros select { min-width: 0; }
+.visitante-filtros button { white-space: nowrap; }
+
+.visitante-encabezado .mini-estado { flex-shrink: 0; font-weight: 650; }
+
+.visitante-selector,
+.visitante-ficha {
+  display: grid;
+  gap: 8px;
+}
+
+.visitante-ficha {
+  padding: 12px;
+  border: 1px solid #dbe5de;
+  border-radius: 10px;
+  background: white;
+  overflow-wrap: anywhere;
+}
+
+.visitante-panel :is(button, select) {
+  min-height: 38px;
+  padding: 6px 9px;
+  border: 1px solid #becfc4;
+  border-radius: 7px;
+  color: #214639;
+  background: #fff;
+  font: inherit;
+}
+
+.visitante-panel button { cursor: pointer; }
+.visitante-panel button:disabled { cursor: default; opacity: .55; }
+.visitante-panel :is(button, select):focus-visible { outline: 2px solid #24795d; outline-offset: 2px; }
+
+.vista-visitante .visitante-mapa {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+@media (max-width: 650px) {
+  .vista-visitante {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .visitante-panel {
+    max-height: 42dvh;
+    gap: 8px;
+    padding: 10px 12px;
+    border-right: 0;
+    border-bottom: 1px solid #dbe5de;
+  }
+
+  .visitante-panel h1 { font-size: 20px; }
+}
+
+.visitante-catalogo summary {
+  cursor: pointer;
+  color: #214639;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.visitante-catalogo summary small {
+  margin-inline-start: 4px;
+  color: #536b5e;
+  font-weight: 600;
+}
+
+.visitante-catalogo ul {
+  display: grid;
+  gap: 4px;
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+}
+
+.visitante-catalogo li button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border-color: transparent;
+  text-align: start;
+  font-size: 14px;
+}
+
+.visitante-catalogo li button:hover,
+.visitante-catalogo li button[aria-pressed='true'] {
+  background: #e8f3ec;
+  border-color: #b8d5c5;
+}
+
+.visitante-catalogo li small {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  color: #536b5e;
+}
+
+.visitante-categoria-color {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px #27352f30;
+}
+
+.visitante-escena {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.visitante-ficha-puesto {
+  position: absolute;
+  z-index: 2;
+  top: 16px;
+  right: 55px;
+  width: min(280px, calc(100% - 74px));
+  box-sizing: border-box;
+  max-height: calc(100% - 41px);
+  overflow: auto;
+  background: #fffefa;
+  box-shadow: 0 12px 32px #27352f30;
+}
+
+.visitante-ficha-puesto :is(h2, p) { margin: 0; }
+
+.visitante-ficha-puesto button {
+  border: 1px solid #b8d5c5;
+  border-radius: 7px;
+  padding: 6px 9px;
+  color: #214639;
+  background: transparent;
+  cursor: pointer;
+}
+
+.visitante-puesto-categoria {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #42584e;
+  font-size: 13px;
+}
+
+.visitante-etiqueta-puesto {
+  pointer-events: none;
+  min-width: 54px;
+  max-width: 180px;
+  padding: 5px 8px;
+  border: 1px solid #fff;
+  border-radius: 6px;
+  background: #155d48;
+  color: #fff;
+  box-shadow: 0 2px 7px #28392f45;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 600 12px/1.3 var(--editor-font);
+}
+
+@media (max-width: 650px) {
+  .visitante-ficha-puesto {
+    inset: auto 10px 34px;
+    width: auto;
+    max-height: 48%;
+  }
+}
