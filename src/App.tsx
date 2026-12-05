@@ -5,12 +5,15 @@ import {
   NavigationControl,
   Popup,
   setWorkerUrl,
-  type GeoJSONSource
+  type GeoJSONSource,
+  type MapMouseEvent
 } from 'maplibre-gl';
 import * as turf from '@turf/turf';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './App.css';
+import { cargarEditor, codificar, useGuardadoNube } from './lib/persistencia';
+import type { EditorNube } from './lib/persistencia';
 
 setWorkerUrl(workerUrl);
 
@@ -40,7 +43,7 @@ type Parte = {
 };
 
 type FuenteHorario = 'tianguis' | 'comerciante' | 'particular';
-type Puesto = {
+export type Puesto = {
   id: string;
   carril: Carril;
   desde: number;
@@ -63,13 +66,13 @@ type Puesto = {
   activo?: boolean; // Ausente en datos antiguos: activo por defecto.
 };
 
-type EjeComercial = { id: string; codigo: string; nombre: string; vertices: Coordenada[] };
+export type EjeComercial = { id: string; codigo: string; nombre: string; vertices: Coordenada[] };
 const EJE_INICIAL = 'eje-a';
 function ejeInicial(): EjeComercial {
   return { id: EJE_INICIAL, codigo: 'A', nombre: '', vertices: [] };
 }
 
-type Cuadra = {
+export type Cuadra = {
   id: string;
   ejeId?: string;
   calle?: string;
@@ -88,8 +91,9 @@ type Cuadra = {
   puestos: Puesto[];
 };
 
-type Tianguis = {
+export type Tianguis = {
   id: string;
+  codigo: string;
   nombre: string;
   descripcion: string;
   estado: EstadoTianguis;
@@ -107,8 +111,8 @@ type Distribucion = {
   cuadras: Cuadra[];
   anchoVisual?: number;
 };
-type DistribucionTianguis = Distribucion & { tianguis: Tianguis };
-type Proyecto = Distribucion & { otrosTianguis?: DistribucionTianguis[] };
+export type DistribucionTianguis = Distribucion & { tianguis: Tianguis };
+export type Proyecto = Distribucion & { otrosTianguis?: DistribucionTianguis[] };
 type FiltroDia = 'todos' | 'Lunes' | 'Martes' | 'Miércoles' | 'Jueves' | 'Viernes' | 'Sábado' | 'Domingo';
 
 function distribuciones(p: Proyecto): DistribucionTianguis[] {
@@ -184,12 +188,21 @@ type MenuContextual = {
   verticeEje?: true;
 };
 
-const ALMACEN_ANTERIOR = 'marchantitos-editor-v2';
-const ALMACEN_V3 = 'marchantitos-editor-v3';
-const ALMACEN_V4 = 'marchantitos-editor-v4';
-const ALMACEN = 'marchantitos-editor-v5';
 const ANCHO_PERIMETRAL_INICIAL = 2.3;
 const COLOR_SIN_CATEGORIA = '#b4bcc5';
+const PITCH_INICIAL = 60;
+const ZOOM_MANCHA = 14;
+const ZOOM_PUESTOS = 17;
+const CAPAS_MANCHA = [
+  'mancha-relleno', 'mancha-contorno', 'mancha-contorno-borrador',
+  'referencia-mancha-relleno', 'referencia-mancha-borde', 'referencia-mancha-borde-borrador'
+];
+
+function nivelMapa(zoom: number) {
+  if (zoom < ZOOM_MANCHA) return 'pins';
+  if (zoom < ZOOM_PUESTOS) return 'manchas';
+  return 'puestos';
+}
 type ModoColorPuestos = 'categorias' | 'carriles';
 type ModuloAdmin = 'mapa' | 'categorias' | 'comerciantes';
 const MAX_HISTORIAL = 50;
@@ -253,7 +266,7 @@ const ANCHOS_Z17: Record<string, number> = {
 };
 
 // --------------------------------------------------
-// ALMACENAMIENTO LOCAL
+// IDENTIDADES PERMANENTES
 // --------------------------------------------------
 
 // Los UUID son identidad; las referencias espaciales son valores derivados.
@@ -266,127 +279,6 @@ function nuevoUUID(): string {
   const h = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
   return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
 }
-const ES_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function migrarIdentidadesPuestos(d: Distribucion): Distribucion {
-  return { ...d, cuadras: d.cuadras.map(c => {
-    // Las piezas de una fusión retienen identidad propia para recuperarlas al separar.
-    // La tabla local evita cambiar dos veces un mismo ID heredado dentro de la cuadra.
-    const ids = new Map<string, string>();
-    const identidad = (id: string) => {
-      if (ES_UUID.test(id)) return id;
-      let uuid = ids.get(id);
-      if (!uuid) { uuid = nuevoUUID(); ids.set(id, uuid); }
-      return uuid;
-    };
-    return { ...c, puestos: c.puestos.map(p => ({ ...p, id: identidad(p.id),
-      ...(p.partes ? { partes: p.partes.map(q => ({ ...q, id: identidad(q.id) })) } : {}) })) };
-  }) };
-}
-
-function normalizarDistribucion(dato: Distribucion): Distribucion {
-  if (!dato || !Array.isArray(dato.cuadras)) throw new Error('Formato inválido');
-  const ejes = dato.tianguis?.ejes?.length ? dato.tianguis.ejes : [ejeInicial()];
-  return {
-      tianguis: dato.tianguis ? { ...dato.tianguis, estado: dato.tianguis.estado === 'publicado' ? 'publicado' : 'borrador', ejes } : null,
-      anchoVisual: typeof dato.anchoVisual === 'number' && Number.isFinite(dato.anchoVisual)
-          ? Math.max(1, Math.min(3, dato.anchoVisual)) : 1.75,
-
-      cuadras: dato.cuadras.map(c => ({
-        ...c,
-        ejeId: ejes.some(e => e.id === c.ejeId) ? c.ejeId : ejes[0].id,
-
-        modoCentral:
-            c.modoCentral === 'sencilla' || c.modoCentral === 'ninguna'
-                ? c.modoCentral
-                : 'doble',
-
-        // Mantiene la geometría de proyectos anteriores sin mostrar el control.
-        recorte: Number.isFinite(c.recorte) ? c.recorte : 0,
-
-        guiasManuales: c.guiasManuales ?? null,
-        limitesCentrales: Array.isArray(c.limitesCentrales) && c.limitesCentrales.length === 2 &&
-            c.limitesCentrales.every(Number.isFinite) && c.limitesCentrales[1] - c.limitesCentrales[0] >= 0.5
-            ? c.limitesCentrales : undefined,
-
-        // Los proyectos guardados anteriormente conservan todos sus carriles.
-        carrilesDesactivados: Array.isArray(c.carrilesDesactivados)
-            ? c.carrilesDesactivados.filter(x => carrilesConfigurados(c).includes(x))
-            : [],
-
-        puestos: Array.isArray(c.puestos)
-            ? c.puestos.map(p => {
-              // Compatibilidad con fusiones de
-              // la versión anterior.
-              if (
-                  p.carril === 'Central fusionado' &&
-                  !p.partes
-              ) {
-                return {
-                  ...p,
-                  partes: [
-                    {
-                      id: `${p.id}-A`,
-                      carril: 'Central A' as CarrilBase,
-                      desde: p.desde,
-                      hasta: p.hasta
-                    },
-                    {
-                      id: `${p.id}-B`,
-                      carril: 'Central B' as CarrilBase,
-                      desde: p.desde,
-                      hasta: p.hasta
-                    }
-                  ]
-                };
-              }
-
-              return p;
-            })
-            : []
-      }))
-    };
-
-}
-
-// Migración única, sin desplazar guías ni alterar el tramo central.
-function ampliarPerimetrales(d: Distribucion): Distribucion {
-  const ampliada = { ...d, cuadras: d.cuadras.map(c => ({ ...c,
-    anchoPerimetral: Math.round(c.anchoPerimetral * 1.15 * 1000) / 1000 })) };
-  const conflicto = conflictoIrregular(ampliada, d.anchoVisual ?? 1.75);
-  if (conflicto) {
-    console.warn('Se conservó el ancho anterior de', d.tianguis?.nombre, conflicto);
-    return d;
-  }
-  return ampliada;
-}
-
-function cargarProyecto(): Proyecto {
-  try {
-    // No se elimina el almacenamiento v2 ni v3: quedan como respaldo de migración.
-    const actual = localStorage.getItem(ALMACEN);
-    const raw = actual ?? localStorage.getItem(ALMACEN_V4) ?? localStorage.getItem(ALMACEN_V3) ?? localStorage.getItem(ALMACEN_ANTERIOR);
-    if (!raw) return { tianguis: null, cuadras: [], otrosTianguis: [] };
-    const dato = JSON.parse(raw) as Proyecto;
-    const preparar = (d: Distribucion) => {
-      const normalizada = migrarIdentidadesPuestos(normalizarDistribucion(d));
-      return actual === null ? ampliarPerimetrales(normalizada) : normalizada;
-    };
-    const activa = preparar(dato);
-    const otros = (Array.isArray(dato.otrosTianguis) ? dato.otrosTianguis : []).map(preparar)
-        .filter((d): d is DistribucionTianguis => d.tianguis !== null);
-    return { ...activa, otrosTianguis: otros };
-
-  } catch (e) {
-    console.warn('No se pudo cargar el proyecto:', e);
-
-    return {
-      tianguis: null,
-      cuadras: []
-    };
-  }
-}
-
 // --------------------------------------------------
 // UTILIDADES GEOMÉTRICAS
 // --------------------------------------------------
@@ -1222,7 +1114,7 @@ function nombreCarrilEspacial(t: Tianguis | null,c: Cuadra,carril: Carril): Carr
   return cuadraInvertida(t,c) ? CARRIL_INVERSO[carril] : carril;
 }
 function codigoTianguis(t: Tianguis | null): string {
-  return t ? t.id.replace(/^T(\d+)$/,(_,n:string)=>`T${n.padStart(2,'0')}`) : 'T?';
+  return t?.codigo ?? 'T?';
 }
 // Estación del centro de un puesto en el marco original de la cuadra.
 // En los irregulares se usa el centro medio de sus vértices. En las fusiones,
@@ -1265,8 +1157,7 @@ function referenciaPuestoActual(proyecto: Proyecto, id: string): string {
 }
 
 // Catálogo global, independiente de la distribución activa y su historial geométrico.
-type CategoriaComercial = { id: string; nombre: string; color: string };
-const ALMACEN_CATEGORIAS = 'marchantitos-categorias-v1';
+export type CategoriaComercial = { id: string; nombre: string; color: string };
 const COLOR_CATEGORIA = '#287f68';
 function claveCategoria(nombre: string) {
   return nombre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('es');
@@ -1280,21 +1171,6 @@ function validarCategoria(lista: CategoriaComercial[], nombre: string, color: st
   if (color.toLowerCase() === COLOR_SIN_CATEGORIA) return 'Ese gris está reservado para los puestos sin categoría. Selecciona otro color.';
   if (lista.some(c => c.id !== id && claveCategoria(c.nombre) === clave)) return 'Ya existe una categoría con ese nombre.';
   return null;
-}
-function cargarCategorias(): { datos: CategoriaComercial[]; error: string } {
-  try {
-    const raw = localStorage.getItem(ALMACEN_CATEGORIAS);
-    if (raw === null) return { datos: [], error: '' };
-    const datos: unknown = JSON.parse(raw);
-    if (!Array.isArray(datos) || !datos.every(c => c && typeof c.id === 'string' && ES_UUID.test(c.id) &&
-        typeof c.nombre === 'string' && !!claveCategoria(c.nombre) && typeof c.color === 'string' && /^#[0-9a-f]{6}$/i.test(c.color)) ||
-        new Set(datos.map(c => c.id)).size !== datos.length || new Set(datos.map(c => claveCategoria(c.nombre))).size !== datos.length) {
-      throw new Error('Catálogo no válido');
-    }
-    return { datos, error: '' };
-  } catch {
-    return { datos: [], error: 'No se pudo leer el catálogo local. No se sobrescribirán sus datos. Revisa el almacenamiento antes de continuar.' };
-  }
 }
 function SeccionPanel({ titulo, children, inicial = false, activa = false }: {
   titulo: string; children: ReactNode; inicial?: boolean; activa?: boolean;
@@ -1312,7 +1188,7 @@ function SeccionPanel({ titulo, children, inicial = false, activa = false }: {
   </section>;
 }
 function CatalogoCategorias({ inicial, categorias, setCategorias, enUso }: {
-  inicial: ReturnType<typeof cargarCategorias>; categorias: CategoriaComercial[];
+  inicial: {error: string}; categorias: CategoriaComercial[];
   setCategorias: (datos: CategoriaComercial[]) => void;
   enUso: (id: string) => boolean;
 }) {
@@ -1324,8 +1200,6 @@ function CatalogoCategorias({ inicial, categorias, setCategorias, enUso }: {
       .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
   function persistir(datos: CategoriaComercial[]) {
     if (inicial.error) return false;
-    try { localStorage.setItem(ALMACEN_CATEGORIAS, JSON.stringify(datos)); }
-    catch { setError('No se pudo guardar el catálogo. No se aplicaron los cambios.'); return false; }
     setCategorias(datos); setError(''); return true;
   }
   function guardar() {
@@ -1380,7 +1254,7 @@ function CatalogoCategorias({ inicial, categorias, setCategorias, enUso }: {
 
 // Catálogo independiente: código monotónico, UUID estable y sin datos personales sensibles.
 type PerfilComercial = Pick<Puesto, 'nombreComercial' | 'categoriaId' | 'descripcionComercial' | 'contactoComercial' | 'aceptaTarjeta' | 'responsables' | 'productos'>;
-type Comerciante = Omit<PerfilComercial, 'nombreComercial'> & { id: string; codigo: string; nombre: string; observaciones: string; aperturaHabitual?: string; cierreHabitual?: string };
+export type Comerciante = Omit<PerfilComercial, 'nombreComercial'> & { id: string; codigo: string; nombre: string; observaciones: string; aperturaHabitual?: string; cierreHabitual?: string };
 type EdicionComerciante = Omit<Comerciante, 'id' | 'codigo'> & { id: string | null };
 type EntradasPendientes = { producto: string; responsable: string };
 const entradasVacias = (): EntradasPendientes => ({producto:'', responsable:''});
@@ -1411,31 +1285,8 @@ function cambiarHerencia(p: DatosComerciales, heredar: boolean, comerciantes: Co
   if (heredar) return {...p, heredarComerciante:!!p.comercianteId};
   return {...p, ...(!tienePerfilPropio(p) ? perfilPropio(perfilEfectivo(p, comerciantes)) : {}), heredarComerciante:false};
 }
-type RegistroComerciantes = { siguiente: number; datos: Comerciante[] };
-const ALMACEN_COMERCIANTES = 'marchantitos-comerciantes-v1';
+export type RegistroComerciantes = { siguiente: number; datos: Comerciante[] };
 function codigoComerciante(n: number): string { return `COM-${String(n).padStart(4, '0')}`; }
-function cargarComerciantes(): { registro: RegistroComerciantes; error: string } {
-  const vacio = { siguiente: 1, datos: [] as Comerciante[] };
-  try {
-    const raw = localStorage.getItem(ALMACEN_COMERCIANTES);
-    if (raw === null) return { registro: vacio, error: '' };
-    const r = JSON.parse(raw) as RegistroComerciantes;
-    if (!r || !Number.isSafeInteger(r.siguiente) || r.siguiente < 1 || !Array.isArray(r.datos) ||
-      !r.datos.every(c => c && typeof c.id === 'string' && ES_UUID.test(c.id) &&
-        typeof c.codigo === 'string' && /^COM-\d{4,}$/.test(c.codigo) &&
-        Number(c.codigo.slice(4)) >= 1 && Number(c.codigo.slice(4)) < r.siguiente &&
-        typeof c.nombre === 'string' && !!c.nombre.trim() && typeof c.observaciones === 'string' &&
-        [c.categoriaId,c.descripcionComercial,c.contactoComercial,c.aperturaHabitual,c.cierreHabitual].every(v=>v===undefined||typeof v==='string') &&
-        (c.aceptaTarjeta===undefined||typeof c.aceptaTarjeta==='boolean') &&
-        [c.responsables,c.productos].every(v=>v===undefined||(Array.isArray(v)&&v.every(x=>typeof x==='string')))) ||
-      new Set(r.datos.map(c => c.id)).size !== r.datos.length || new Set(r.datos.map(c => c.codigo)).size !== r.datos.length) {
-      throw new Error('Catálogo no válido');
-    }
-    return { registro: r, error: '' };
-  } catch {
-    return { registro: vacio, error: 'No se pudo leer el catálogo de comerciantes. Se conservará el almacenamiento original.' };
-  }
-}
 function guardarComerciante(registro: RegistroComerciantes, edicion: EdicionComerciante, categorias: CategoriaComercial[]): RegistroComerciantes {
   const nombre = edicion.nombre.trim().replace(/\s+/g, ' ');
   const observaciones = edicion.observaciones.trim();
@@ -1468,7 +1319,7 @@ function ordenarComerciantes(datos: Comerciante[], categorias: CategoriaComercia
   });
 }
 function CatalogoComerciantes({ inicial, registro, setRegistro, asignaciones, enUso, categorias, sugerenciasGlobales }: {
-  inicial: ReturnType<typeof cargarComerciantes>; registro: RegistroComerciantes;
+  inicial: {error: string}; registro: RegistroComerciantes;
   setRegistro: (r: RegistroComerciantes) => void; asignaciones: AsignacionPuesto[];
   enUso: (id: string) => boolean; categorias: CategoriaComercial[]; sugerenciasGlobales:string[];
 }) {
@@ -1480,8 +1331,6 @@ function CatalogoComerciantes({ inicial, registro, setRegistro, asignaciones, en
   const resultados = useMemo(()=>ordenarComerciantes(registro.datos,categorias,orden,busqueda),[registro.datos,categorias,orden,busqueda]);
   function persistir(r: RegistroComerciantes) {
     if (inicial.error) return false;
-    try { localStorage.setItem(ALMACEN_COMERCIANTES, JSON.stringify(r)); }
-    catch { setError('No se pudo guardar el catálogo. No se aplicaron los cambios.'); return false; }
     setRegistro(r); setError(''); return true;
   }
   function guardar(datos: EdicionComerciante) {
@@ -1580,14 +1429,29 @@ function horarioEfectivo(t:Tianguis,p:DatosComerciales,comerciantes:Comerciante[
   const cierre=valido && b && b<t.cierre ? b : t.cierre;
   return {fuente,solicitada,apertura,cierre,valido,limitado:valido&&(apertura!==a||cierre!==b),sinCoincidencia:apertura>=cierre};
 }
-// El horario del puesto nunca amplía el del tianguis. Hora local de Guadalajara.
+const relojGuadalajara = new Intl.DateTimeFormat('es-MX', {
+  timeZone: 'America/Mexico_City',
+  weekday: 'long',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23'
+});
+
+function horarioLocalTianguis(t: Tianguis, fecha = new Date()) {
+  const partes = relojGuadalajara.formatToParts(fecha);
+  const valor = (tipo: Intl.DateTimeFormatPartTypes) => partes.find(p => p.type === tipo)?.value ?? '';
+  const dia = claveCategoria(valor('weekday'));
+  return {
+    hora: `${valor('hour')}:${valor('minute')}`,
+    operaHoy: t.dias.some(d => claveCategoria(d) === dia)
+  };
+}
+
+// El horario del puesto nunca amplía el del tianguis.
 function disponibilidadPuesto(t: Tianguis, p: Puesto, fecha: Date = new Date(), comerciantes:Comerciante[]=[]): DisponibilidadPuesto {
   if (!puestoVisibleVisitante(t,p)) return {estado:'oculto', texto: !puestoActivo(p) ? 'Puesto desactivado' : 'Tianguis en borrador'};
-  const partes = new Intl.DateTimeFormat('es-MX', {timeZone:'America/Mexico_City', weekday:'long', hour:'2-digit', minute:'2-digit', hourCycle:'h23'}).formatToParts(fecha);
-  const valor = (tipo: string) => partes.find(x=>x.type===tipo)?.value ?? '';
-  const hora = `${valor('hour')}:${valor('minute')}`;
-  const dia = claveCategoria(valor('weekday'));
-  if (!t.dias.some(d=>claveCategoria(d)===dia)) return {estado:'cerrado',texto:'Tianguis cerrado hoy'};
+  const { hora, operaHoy } = horarioLocalTianguis(t, fecha);
+  if (!operaHoy) return {estado:'cerrado',texto:'Tianguis cerrado hoy'};
   const {apertura,cierre,valido}=horarioEfectivo(t,p,comerciantes);
   if(!valido)return {estado:'cerrado',texto:'Horario pendiente de configurar'};
   if (apertura >= cierre) return {estado:'cerrado',texto:'Sin horario coincidente hoy'};
@@ -1680,10 +1544,11 @@ function EditorComerciante({inicial,codigo,categorias,sugerenciasGlobales,prefij
     <div className="ficha-acciones ficha-pie"><button type="button" onClick={cancelar}>Cancelar</button><button type="submit" className="ficha-guardar">Guardar comerciante</button></div>
   </form>;
 }
-function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes, sugerenciasGlobales, errorCatalogos, guardar, cancelar, ubicacion, crearComerciante, codigoNuevo }: {
+function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes, sugerenciasGlobales, errorCatalogos, guardar, cancelar, ubicacion, crearComerciante, codigoNuevo, confirmarAsignacion }: {
   puesto: Puesto; tianguis: Tianguis; categorias: CategoriaComercial[]; comerciantes: Comerciante[];
   sugerenciasGlobales: string[]; errorCatalogos: boolean; guardar: (datos: DatosComerciales) => boolean; cancelar: () => void;
   ubicacion:ReactNode;crearComerciante:(d:EdicionComerciante)=>Comerciante;codigoNuevo:string;
+  confirmarAsignacion:(id:string)=>boolean;
 }) {
   const [datos, setDatos] = useState<DatosComerciales>(() => ({...perfilPropio(puesto),comercianteId:puesto.comercianteId,heredarComerciante:heredaComerciante(puesto),fuenteHorario:fuenteHorarioSolicitada(puesto,comerciantes),aperturaParticular:puesto.aperturaParticular??'',cierreParticular:puesto.cierreParticular??'',activo:puestoActivo(puesto)}));
   const [busqueda,setBusqueda]=useState('');const [error,setError]=useState('');const [creando,setCreando]=useState(false);
@@ -1702,7 +1567,7 @@ function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes,
   const resultados=comerciantes.filter(c=>claveCategoria(`${c.codigo} ${c.nombre}`).includes(claveCategoria(busqueda))).sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
   const hayPendientes=()=>!!(pendientes.producto.trim()||pendientes.responsable.trim());
   function editar<K extends keyof DatosComerciales>(campo:K,valor:DatosComerciales[K]){setDatos(d=>({...d,[campo]:valor}));setError('');}
-  function asignar(id:string){if(hayPendientes()){setError('Agrega o borra los productos y responsables pendientes antes de cambiar la asignación.');return;}setDatos(d=>cambiarAsignacion(d,id,comerciantes));setBusqueda('');setSelectorAbierto(false);selectorBoton.current?.focus();setError('');}
+  function asignar(id:string){if(hayPendientes()){setError('Agrega o borra los productos y responsables pendientes antes de cambiar la asignación.');return;}if(id && id!==datos.comercianteId && id!==puesto.comercianteId && !confirmarAsignacion(id))return;setDatos(d=>cambiarAsignacion(d,id,comerciantes));setBusqueda('');setSelectorAbierto(false);selectorBoton.current?.focus();setError('');}
   function confirmar(){
     if(errorCatalogos)return;
     if(hayPendientes()){setError('Agrega o borra los productos y responsables pendientes antes de guardar.');return;}
@@ -2011,22 +1876,29 @@ function DialogoTraslado({proyecto,origen,puesto,comerciantes,confirmar,cancelar
   </dialog>;
 }
 
-function App() {
-  const inicial = useMemo(
-      cargarProyecto,
-      []
-  );
+function Editor({ nube }: {nube: EditorNube}) {
+  const inicial = nube.proyecto;
 
   const [proyecto, setProyecto] =
       useState<Proyecto>(inicial);
   const [moduloAdmin, setModuloAdmin] = useState<ModuloAdmin>('mapa');
   const moduloAdminRef = useRef<ModuloAdmin>('mapa');
-  const [catalogoInicial] = useState(cargarCategorias);
-  const [categorias, setCategorias] = useState(catalogoInicial.datos);
-  const [comerciantesInicial] = useState(cargarComerciantes);
-  const [registroComerciantes, setRegistroComerciantes] = useState(comerciantesInicial.registro);
+  const catalogoInicial = {error:''};
+  const comerciantesInicial = {error:''};
+  const [categorias, setCategorias] = useState(nube.categorias);
+  const [registroComerciantes, setRegistroComerciantes] = useState(nube.registro);
   const asignaciones = useMemo(() => moduloAdmin === 'comerciantes' ? asignacionesComerciales(proyecto, registroComerciantes.datos) : [], [proyecto, moduloAdmin, registroComerciantes.datos]);
   const [modoColor, setModoColor] = useState<ModoColorPuestos>('categorias');
+  const [mostrarDuplicados,setMostrarDuplicados]=useState(true);
+  const duplicados=useMemo(()=>{
+    const grupos=new Map<string,Puesto[]>();
+    for(const c of proyecto.cuadras) for(const p of c.puestos) {
+      if(!p.comercianteId)continue;
+      const grupo=grupos.get(p.comercianteId)??[];
+      grupo.push(p);grupos.set(p.comercianteId,grupo);
+    }
+    return [...grupos.values()].filter(g=>g.length>1).flatMap(g=>g.map(p=>p.id));
+  },[proyecto.cuadras]);
   const historialRef = useRef<{ anteriores: Proyecto[]; siguientes: Proyecto[] }>({
     anteriores: [], siguientes: []
   });
@@ -2113,9 +1985,10 @@ function App() {
   });
 
   // Cámara
-  const [pitch, setPitch] = useState(40);
+  const [pitch, setPitch] = useState(PITCH_INICIAL);
   const [bearing, setBearing] = useState(-20);
-  const [zoom, setZoom] = useState(17);
+  const [zoom, setZoom] = useState(ZOOM_PUESTOS);
+  const [nivel, setNivel] = useState(() => nivelMapa(ZOOM_PUESTOS));
 
   // Calles
   const anchoCalle = proyecto.anchoVisual ?? 1.75;
@@ -2148,9 +2021,6 @@ function App() {
 
   const marcadoresRef =
       useRef<Marker[]>([]);
-
-  const pinRef =
-      useRef<Marker | null>(null);
 
   const arrastreRef =
       useRef<Arrastre | null>(null);
@@ -2187,18 +2057,9 @@ function App() {
 
   }, [anchoCalle, seleccionMultiple]);
 
-  const todasIniciales = distribuciones(inicial);
-  const numeroTianguisRef = useRef(Math.max(0, ...todasIniciales.map(d => Number(d.tianguis.id.slice(1)) || 0)));
-  const cuadrasIniciales = inicial.tianguis ? todasIniciales.flatMap(d => d.cuadras) : [...inicial.cuadras, ...todasIniciales.flatMap(d => d.cuadras)];
-  const numeroCuadraRef = useRef(
-      Math.max(
-          0,
-          ...cuadrasIniciales.map(
-              c => Number(c.id.slice(1)) || 0
-          )
-      )
-  );
-
+  const numeroTianguisRef = useRef(nube.ultimoTianguis);
+  const datosNube = useMemo(()=>codificar(proyecto,categorias,registroComerciantes,numeroTianguisRef.current),[proyecto,categorias,registroComerciantes]);
+  const guardadoNube = useGuardadoNube(nube,datosNube);
 
   const ejes = ejesDe(proyecto.tianguis);
   const ejeActivo = ejes.find(e => e.id === ejeSeleccionado) ?? ejes[0];
@@ -2240,9 +2101,9 @@ function App() {
       .replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es').trim();
   const consultaTianguis = normalizarBusqueda(busquedaTianguis);
   const resultadosTianguis = visibles.filter(({ tianguis: t }) =>
-      normalizarBusqueda(`${t.nombre} ${t.dias.join(' ')} ${t.id}`).includes(consultaTianguis))
+      normalizarBusqueda(`${t.nombre} ${t.dias.join(' ')} ${t.codigo}`).includes(consultaTianguis))
       .sort((a, b) => a.tianguis.nombre.localeCompare(b.tianguis.nombre, 'es') ||
-          a.tianguis.id.localeCompare(b.tianguis.id, 'es', { numeric: true }));
+          a.tianguis.codigo.localeCompare(b.tianguis.codigo, 'es', { numeric: true }));
 
   function cerrarSelectorTianguis(devolverFoco = false) {
     setSelectorAbierto(false);
@@ -2418,20 +2279,45 @@ function App() {
         !arrastreRef.current && !arrastreIrregularRef.current && !arrastrePuestoRef.current && !grupoRef.current;
   }
 
-  function encuadrarTianguis(lista: Tianguis[]) {
+  function encuadrarTianguis(lista: Tianguis[], vista?: 'manchas' | 'puestos') {
+    const mapa = mapaRef.current;
     const puntos = lista.flatMap(t => t.vertices);
-    if (!puntos.length) return;
-    const b = turf.bbox(turf.featureCollection(puntos.map(p => turf.point(p))));
-    mapaRef.current?.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 80, maxZoom: 17.5 });
+    if (!mapa || !puntos.length) return;
+    const [oeste, sur, este, norte] = turf.bbox(turf.featureCollection(puntos.map(p => turf.point(p))));
+    const limites: [Coordenada, Coordenada] = [[oeste, sur], [este, norte]];
+    const opciones = {
+      padding: 80,
+      bearing: mapa.getBearing(),
+      pitch: mapa.getPitch(),
+      maxZoom: vista === 'manchas' ? (ZOOM_MANCHA + ZOOM_PUESTOS) / 2 : 17.5
+    };
+
+    if (!vista) {
+      mapa.fitBounds(limites, opciones);
+      return;
+    }
+
+    const camara = mapa.cameraForBounds(limites, opciones);
+    const zoomMinimo = vista === 'manchas' ? ZOOM_MANCHA : ZOOM_PUESTOS;
+    const centro: Coordenada = [(oeste + este) / 2, (sur + norte) / 2];
+    mapa.flyTo({
+      center: camara?.center ?? centro,
+      zoom: Math.max(zoomMinimo, camara?.zoom ?? zoomMinimo),
+      pitch: opciones.pitch,
+      bearing: opciones.bearing
+    });
   }
 
   function elegirTianguis(id: string | null) {
     if (!puedeCambiarActivo()) return;
     const actual = proyectoRef.current;
-    if ((actual.tianguis?.id ?? null) === id) return;
+    if ((actual.tianguis?.id ?? null) === id) {
+      if (actual.tianguis) encuadrarTianguis([actual.tianguis], 'puestos');
+      return;
+    }
     const nuevo = activarDistribucion(actual, id);
     publicarProyecto(nuevo); // Navegación: no modifica el historial.
-    if (nuevo.tianguis) encuadrarTianguis([nuevo.tianguis]);
+    if (nuevo.tianguis) encuadrarTianguis([nuevo.tianguis], 'puestos');
     setMensaje(nuevo.tianguis ? `Editando «${nuevo.tianguis.nombre}».` : 'Ningún tianguis activo.');
   }
 
@@ -2497,9 +2383,17 @@ function App() {
   function crearComercianteDesdeFicha(datos:EdicionComerciante):Comerciante {
     if(catalogoInicial.error||comerciantesInicial.error)throw new Error('No se pudo leer un catálogo.');
     const nuevo=guardarComerciante(registroComerciantes,{...datos,id:null},categorias);
-    localStorage.setItem(ALMACEN_COMERCIANTES,JSON.stringify(nuevo));
     setRegistroComerciantes(nuevo);
     return nuevo.datos[nuevo.datos.length-1];
+  }
+  function confirmarAsignacionDuplicada(pid:string,id:string) {
+    const pr=proyectoRef.current;
+    const otros=pr.cuadras.flatMap(c=>c.puestos).filter(p=>p.id!==pid&&p.comercianteId===id);
+    if(!otros.length)return true;
+    const nombre=registroComerciantes.datos.find(c=>c.id===id)?.nombre??'El comerciante';
+    const codigos=referenciasPuestos(pr.tianguis,pr.cuadras,pr.anchoVisual??1.75);
+    const detalle=otros.slice(0,10).map(p=>`${codigos.get(p.id)??'Puesto sin referencia'}${puestoActivo(p)?'':' (inactivo)'}`).join('\n');
+    return window.confirm(`${nombre} ya tiene ${otros.length} puesto(s) asignado(s) en este tianguis.\n\n${detalle}${otros.length>10?`\n+${otros.length-10} más`:''}\n\n¿Deseas asignarlo también a este puesto?`);
   }
   function guardarDatosPuesto(cid: string, pid: string, datos: DatosComerciales) {
     const actual = proyectoRef.current.cuadras.find(c=>c.id===cid)?.puestos.find(p=>p.id===pid);
@@ -2616,25 +2510,6 @@ function App() {
       window.removeEventListener('blur', terminarSlider);
     };
   }, [formularioAbierto]);
-
-  // ------------------------------------------------
-  // GUARDADO AUTOMÁTICO
-  // ------------------------------------------------
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(
-          ALMACEN,
-          JSON.stringify(proyecto)
-      );
-
-    } catch (e) {
-      console.warn(
-          'No se pudo guardar:',
-          e
-      );
-    }
-  }, [proyecto]);
 
   // ------------------------------------------------
   // REDIMENSIONAR DIVISIONES
@@ -2755,8 +2630,8 @@ function App() {
         20.7047
       ],
 
-      zoom: 17,
-      pitch: 40,
+      zoom: ZOOM_PUESTOS,
+      pitch: PITCH_INICIAL,
       bearing: -20,
       maxPitch: 60
     });
@@ -2777,6 +2652,8 @@ function App() {
     observer.observe(
         contenedorRef.current
     );
+
+    mapa.on('zoom', () => setNivel(nivelMapa(mapa.getZoom())));
 
     mapa.on('zoomend', () => {
       setZoom(
@@ -2872,9 +2749,7 @@ function App() {
       }
       // Los puestos y cuadras activos tienen prioridad. Fuera de ellos,
       // reunir todos los tianguis visibles bajo el punto (incluidos coincidentes).
-      const capasTianguis = ['mancha-relleno', 'mancha-contorno', 'mancha-contorno-borrador',
-        'referencia-mancha-relleno', 'referencia-mancha-borde', 'referencia-mancha-borde-borrador', 'referencia-centros-puntos']
-          .filter(id => mapa.getLayer(id));
+      const capasTianguis = CAPAS_MANCHA.filter(id => mapa.getLayer(id));
       if (!capasTianguis.length) return false;
       const mercados = mapa.queryRenderedFeatures([x, y], { layers: capasTianguis });
       const ids = mercados.map(f => f.properties?.tianguisId)
@@ -2988,7 +2863,6 @@ function App() {
         'mancha',
         'referencia-mancha',
         'referencia-puestos',
-        'referencia-centros',
         'borrador',
         'borrador-puntos',
         'guias',
@@ -3032,8 +2906,22 @@ function App() {
         tramaInactiva[i+3]=(x+y)%8<2?185:0;
       }
       mapa.addImage('trama-puesto-inactivo',{width:8,height:8,data:tramaInactiva});
+      for (const source of ['referencia-mancha', 'mancha']) {
+        mapa.addLayer({
+          id: `${source}-sombra`,
+          type: 'line',
+          source,
+          layout: { 'line-join': 'round' },
+          paint: {
+            'line-color': '#243B39',
+            'line-width': 8,
+            'line-blur': 4,
+            'line-opacity': 0.18
+          }
+        });
+      }
       mapa.addLayer({ id: 'referencia-mancha-relleno', type: 'fill', source: 'referencia-mancha',
-        paint: { 'fill-color': '#64748B', 'fill-opacity': 0.13 } });
+        paint: { 'fill-color': '#64748B', 'fill-opacity': 0.16 } });
       mapa.addLayer({ id: 'referencia-mancha-trama', type: 'fill', source: 'referencia-mancha',
         filter: ['==', ['get', 'estado'], 'borrador'],
         paint: { 'fill-pattern': 'trama-borrador-gris', 'fill-opacity': 0.7 } });
@@ -3061,11 +2949,9 @@ function App() {
             ['linear'],
             ['zoom'],
 
-            12, 0,
-            14, 0.29,
-            17, 0.16,
-            20, 0.07,
-            22, 0.06
+            ZOOM_MANCHA, 0.29,
+            ZOOM_PUESTOS, 0.20,
+            22, 0.16
           ]
         }
       });
@@ -3100,9 +2986,6 @@ function App() {
           ]
         }
       });
-
-      mapa.addLayer({ id: 'referencia-centros-puntos', type: 'circle', source: 'referencia-centros',
-        paint: { 'circle-radius': 5, 'circle-color': '#64748B', 'circle-stroke-color': '#FFFFFF', 'circle-stroke-width': 1.5 } });
 
       // ---------------------------------------
       // PERÍMETRO EN CONSTRUCCIÓN
@@ -3209,6 +3092,12 @@ function App() {
         }
       });
 
+      // Resaltado independiente de las categorías y de la selección.
+      mapa.addLayer({id:'puestos-duplicados',type:'line',source:'puestos',
+        filter:['in',['get','id'],['literal',[]]],
+        paint:{'line-color':'#c2410c','line-width':5,'line-opacity':0,
+          'line-color-transition':{duration:0,delay:0},
+          'line-opacity-transition':{duration:0,delay:0},'line-width-transition':{duration:0,delay:0}}});
       // ---------------------------------------
       // SELECCIÓN MÚLTIPLE
       // ---------------------------------------
@@ -3960,25 +3849,8 @@ function App() {
       // ---------------------------------------
 
       const guardado = proyectoRef.current;
-
-      if (
-          guardado.tianguis?.vertices.length &&
-          guardado.tianguis.vertices.length >= 3
-      ) {
-        const b = turf.bbox(
-            poligono(guardado.tianguis.vertices)
-        );
-
-        mapa.fitBounds(
-            [
-              [b[0], b[1]],
-              [b[2], b[3]]
-            ],
-            {
-              padding: 80,
-              maxZoom: 17.5
-            }
-        );
+      if (guardado.tianguis && guardado.tianguis.vertices.length >= 3) {
+        encuadrarTianguis([guardado.tianguis]);
       } else {
         encuadrarTianguis(distribuciones(guardado).map(d => d.tianguis));
       }
@@ -4074,7 +3946,7 @@ function App() {
         }
 
         const id =
-            `C${++numeroCuadraRef.current}`;
+            nuevoUUID();
 
         cambiarProyecto(anterior => ({
           ...anterior,
@@ -4137,8 +4009,6 @@ function App() {
           m => m.remove()
       );
 
-      pinRef.current?.remove();
-
       mapaRef.current = null;
       mapa.remove();
     };
@@ -4149,9 +4019,9 @@ function App() {
   // ------------------------------------------------
 
   useEffect(() => {
-    if (listo) {
-      mapaRef.current?.setPitch(pitch);
-      mapaRef.current?.setBearing(bearing);
+    const mapa = mapaRef.current;
+    if (listo && mapa && (mapa.getPitch() !== pitch || mapa.getBearing() !== bearing)) {
+      mapa.jumpTo({ pitch, bearing });
     }
 
   }, [
@@ -4255,10 +4125,6 @@ function App() {
     poner('referencia-mancha', turf.featureCollection(referencias
         .filter(d => d.tianguis.vertices.length >= 3)
         .map(d => turf.feature(poligono(d.tianguis.vertices).geometry, { tianguisId: d.tianguis.id, estado: d.tianguis.estado }))));
-    poner('referencia-centros', turf.featureCollection(referencias
-        .filter(d => d.tianguis.vertices.length >= 3)
-        .map(d => turf.feature(turf.pointOnFeature(poligono(d.tianguis.vertices)).geometry,
-            { tianguisId: d.tianguis.id }))));
     const puestosReferencia = referencias.flatMap(d => d.cuadras.flatMap(c => {
       const g = obtenerGuias(c, d.anchoVisual ?? 1.75);
       return c.puestos.map(p => figuraPuesto(c, g, p));
@@ -4516,96 +4382,337 @@ function App() {
     seleccionados
   ]);
 
+  // Mini-ficha compacta: solo escritorio, sin capturar clics ni modificar datos.
+  useEffect(()=>{
+    const m=mapaRef.current;
+    if(!listo||!m||moduloAdmin!=='mapa'||modo!=='ninguno'||formularioAbierto||menuContextual||fichaPuestoId||trasladoId||accionComercial)return;
+    let timer:number|undefined;
+    let popup:Popup|null=null;
+    let candidato:string|null=null;
+    let punto:Coordenada|null=null;
+    function cerrar(){
+      if(timer!==undefined)window.clearTimeout(timer);
+      timer=undefined;popup?.remove();popup=null;candidato=null;punto=null;
+    }
+    function ocupado(){return !!(arrastreRef.current||arrastreIrregularRef.current||arrastrePuestoRef.current||grupoRef.current||accionComercialRef.current||m!.isMoving()||fichaDialogRef.current?.open);}
+    function mover(e:import('maplibre-gl').MapMouseEvent){
+      if(ocupado()||e.originalEvent.buttons!==0||e.originalEvent.target!==m!.getCanvas()){cerrar();return;}
+      const hit=m!.queryRenderedFeatures(e.point,{layers:['puestos-relleno']})[0]?.properties;
+      const id=hit?.id;
+      if(typeof id!=='string'){cerrar();return;}
+      if(candidato===id){punto=[e.lngLat.lng,e.lngLat.lat];return;}
+      cerrar();candidato=id;punto=[e.lngLat.lng,e.lngLat.lat];
+      timer=window.setTimeout(()=>{
+        timer=undefined;
+        if(ocupado()||candidato!==id||!punto)return;
+        const p=proyectoRef.current.cuadras.find(c=>c.id===hit?.cuadraId)?.puestos.find(p=>p.id===id);
+        if(!p)return;
+        const perfil=perfilEfectivo(p,registroComerciantes.datos);
+        const categoria=categorias.find(c=>c.id===perfil.categoriaId);
+        const nombre=perfil.nombreComercial?.trim();
+        const productos=listaComercial(perfil.productos);
+        const contenido=document.createElement('div');
+        Object.assign(contenido.style,{fontFamily:'var(--editor-font),system-ui,sans-serif',fontSize:'12px',lineHeight:'1.4',color:'#26332f',maxWidth:'220px',overflowWrap:'anywhere'});
+        if(nombre){const titulo=document.createElement('strong');titulo.textContent=nombre;titulo.style.fontSize='13px';contenido.append(titulo);}
+        const fila=document.createElement('div');Object.assign(fila.style,{display:'flex',alignItems:'center',gap:'6px',marginTop:nombre?'3px':'0',color:nombre?'#64748b':'#26332f',fontWeight:nombre?'400':'600'});
+        const color=document.createElement('span');Object.assign(color.style,{width:'8px',height:'8px',borderRadius:'50%',flexShrink:'0',background:categoria?.color??COLOR_SIN_CATEGORIA});
+        const texto=document.createElement('span');texto.textContent=categoria?.nombre??'Sin categoría';fila.append(color,texto);contenido.append(fila);
+        if(productos.length){const lista=document.createElement('div');lista.style.marginTop='5px';lista.textContent=productos.slice(0,4).join(', ');if(productos.length>4){const mas=document.createElement('span');mas.textContent=` +${productos.length-4} más`;Object.assign(mas.style,{color:'#287f68',fontWeight:'600'});lista.append(mas);}contenido.append(lista);}
+        popup=new Popup({closeButton:false,closeOnClick:false,offset:13,maxWidth:'246px',className:'mini-ficha-puesto'}).setLngLat(punto).setDOMContent(contenido).addTo(m!);
+        const el=popup.getElement();el.style.pointerEvents='none';
+        el.querySelector<HTMLElement>('.maplibregl-popup-content')?.style.setProperty('pointer-events','none');
+      },350);
+    }
+    const canvas=m.getCanvas();
+    m.on('mousemove',mover);m.on('mousedown',cerrar);m.on('movestart',cerrar);m.on('contextmenu',cerrar);
+    canvas.addEventListener('mouseleave',cerrar);canvas.addEventListener('touchstart',cerrar);
+    return ()=>{cerrar();m.off('mousemove',mover);m.off('mousedown',cerrar);m.off('movestart',cerrar);m.off('contextmenu',cerrar);canvas.removeEventListener('mouseleave',cerrar);canvas.removeEventListener('touchstart',cerrar);};
+  },[listo,moduloAdmin,modo,formularioAbierto,menuContextual,fichaPuestoId,trasladoId,accionComercial,proyecto,categorias,registroComerciantes.datos]);
+
+  // Latido lento, sin cambios en GeoJSON ni en la persistencia.
+  useEffect(()=>{
+    const m=mapaRef.current;
+    if(!listo||!m?.getLayer('puestos-duplicados'))return;
+    const ids=mostrarDuplicados&&moduloAdmin==='mapa'&&modo==='ninguno'?duplicados:[];
+    m.setFilter('puestos-duplicados',['in',['get','id'],['literal',ids]]);
+    if(!ids.length){m.setPaintProperty('puestos-duplicados','line-opacity',0);return;}
+    const reducido=window.matchMedia('(prefers-reduced-motion: reduce)');
+    const inicio=performance.now();
+    const actualizar=()=>{
+      if(!m.getLayer('puestos-duplicados'))return;
+      const ocupado=!!(arrastrePuestoRef.current||arrastreIrregularRef.current||arrastreRef.current||grupoRef.current);
+      const onda=reducido.matches?1:(1+Math.cos((performance.now()-inicio)*2*Math.PI/1400))/2;
+      // El borde permanece visible y pulsa entre ámbar claro y naranja intenso.
+      const claro=[255,209,102], intenso=[194,65,12];
+      const rgb=claro.map((v,i)=>Math.round(v+(intenso[i]-v)*onda));
+      m.setPaintProperty('puestos-duplicados','line-color',`rgb(${rgb.join(',')})`);
+      m.setPaintProperty('puestos-duplicados','line-opacity',ocupado?0:0.85+0.15*onda);
+      m.setPaintProperty('puestos-duplicados','line-width',3.5+3*onda);
+    };
+    actualizar();const interval=window.setInterval(actualizar,50);
+    return ()=>window.clearInterval(interval);
+  },[listo,mostrarDuplicados,duplicados,moduloAdmin,modo]);
+
   // ------------------------------------------------
-  // PIN DEL TIANGUIS
+  // NIVELES DE DETALLE DEL MAPA
   // ------------------------------------------------
+
+  const ajustandoTrazado = modo !== 'ninguno' || formularioAbierto || !!accionComercial;
 
   useEffect(() => {
-    pinRef.current?.remove();
-    pinRef.current = null;
+    const mapa = mapaRef.current;
+    if (!listo || !mapa) return;
 
-    const m = mapaRef.current;
-    const t = proyecto.tianguis;
-
-    if (
-        !listo ||
-        !m ||
-        !t || modo !== 'ninguno' || formularioAbierto ||
-        t.vertices.length < 3
-    ) {
-      return;
+    for (const capa of [...CAPAS_MANCHA, 'mancha-sombra', 'mancha-trama-borrador',
+      'referencia-mancha-sombra', 'referencia-mancha-trama']) {
+      const referencia = capa.startsWith('referencia-');
+      mapa.setLayerZoomRange(capa, ajustandoTrazado && !referencia ? 0 : ZOOM_MANCHA, 24);
     }
 
-    const p = coord(
-        turf.pointOnFeature(
-            poligono(t.vertices)
-        ).geometry.coordinates
+    for (const capa of ['referencia-puestos-relleno', 'referencia-puestos-borde']) {
+      mapa.setLayerZoomRange(capa, ZOOM_PUESTOS, 24);
+    }
+
+    for (const capa of ['ejes-lineas', 'ejes-hitbox', 'ejes-extremos', 'guias-lineas',
+      'cuadras-hitbox', 'carriles-hitbox', 'puestos-relleno', 'puestos-inactivos-trama',
+      'puestos-borde', 'puestos-duplicados', 'puestos-seleccionados',
+      'divisiones-visibles', 'division-resaltada', 'divisiones-hitbox']) {
+      mapa.setLayerZoomRange(capa, ajustandoTrazado ? 0 : ZOOM_PUESTOS, 24);
+    }
+  }, [listo, ajustandoTrazado]);
+
+  useEffect(() => {
+    const mapa = mapaRef.current;
+    if (!listo || !mapa || nivel !== 'pins' || ajustandoTrazado) return;
+
+    const mercados = distribuciones(proyecto).filter(({ tianguis }) =>
+      tianguis.vertices.length >= 3 &&
+      (tianguis.id === proyecto.tianguis?.id || (mostrarOtros && coincideDia(tianguis, filtroDia)))
     );
+    const pines = mercados.map(({ tianguis: t }) => {
+      const punto = turf.pointOnFeature(poligono(t.vertices)).geometry.coordinates;
+      const boton = document.createElement('button');
+      boton.type = 'button';
+      boton.className = t.id === proyecto.tianguis?.id ? 'pin-tianguis pin-tianguis-activo' : 'pin-tianguis';
+      boton.dataset.tianguisId = t.id;
+      boton.setAttribute('aria-label', `Acercar a ${t.nombre}`);
 
-    let popup: Popup | null = null;
-    const pin = new Marker({
-      color: '#287FC0'
-    })
-        .setLngLat(p)
-        .addTo(m);
+      boton.addEventListener('click', e => {
+        e.stopPropagation();
+        if (Date.now() >= ignorarClickContextualRef.current) encuadrarTianguis([t], 'manchas');
+      });
+      boton.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (Date.now() >= ignorarClickContextualRef.current) abrirMenuTianguis([t.id], e.clientX, e.clientY);
+      });
 
-    pin.getElement().style.cursor =
-        'pointer';
-    pin.getElement().addEventListener('contextmenu', e => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (Date.now() < ignorarClickContextualRef.current) return;
-      popup?.remove();
-      abrirMenuTianguis([t.id], e.clientX, e.clientY);
+      return new Marker({ element: boton, anchor: 'center' }).setLngLat(coord(punto)).addTo(mapa);
     });
+    return () => pines.forEach(pin => pin.remove());
+  }, [listo, nivel, ajustandoTrazado, proyecto, mostrarOtros, filtroDia]);
 
-    pin.getElement().addEventListener(
-        'click',
-        e => {
-          e.stopPropagation();
+  useEffect(() => {
+    const mapa = mapaRef.current;
+    if (!listo || !mapa || ajustandoTrazado || moduloAdmin !== 'mapa' ||
+        menuContextual || fichaPuestoId || trasladoId) return;
 
-          const contenido =
-              document.createElement('div');
+    const contenedor = mapa.getContainer();
+    const canvas = mapa.getCanvas();
+    const mercados = new Map(distribuciones(proyecto).map(({ tianguis }) => [tianguis.id, tianguis]));
+    const idFicha = 'ficha-mapa-tianguis';
+    let ficha: { popup: Popup; id: string; pin?: HTMLElement; reloj: number } | null = null;
+    let inicio: Coordenada | null = null;
+    let primerToque: { id: string; punto: Coordenada; instante: number } | null = null;
 
-          const titulo =
-              document.createElement('strong');
+    function cerrar() {
+      if (!ficha) return;
+      window.clearInterval(ficha.reloj);
+      ficha.pin?.removeAttribute('aria-describedby');
+      ficha.popup.remove();
+      ficha = null;
+    }
 
-          titulo.textContent = t.nombre;
+    function mostrar(t: Tianguis, ancla: Coordenada, pin?: HTMLElement) {
+      if (ficha?.id === t.id) return;
+      cerrar();
+      const contenido = document.createElement('div');
+      contenido.id = idFicha;
+      contenido.className = 'ficha-mapa-tianguis';
+      contenido.setAttribute('role', 'tooltip');
 
-          const datos =
-              document.createElement('p');
+      const nombre = document.createElement('strong');
+      nombre.textContent = t.nombre;
+      const dias = document.createElement('span');
+      dias.textContent = t.dias.length ? t.dias.join(', ') : 'Días por definir';
+      const horario = document.createElement('span');
+      const horarioValido = horarioCompletoValido(t.apertura, t.cierre);
+      horario.textContent = horarioValido ? `${t.apertura}–${t.cierre}` : 'Horario por definir';
+      const estado = document.createElement('span');
 
-          datos.textContent =
-              `${t.dias.join(', ')} · ${t.apertura}–${t.cierre} · ${t.estado === 'publicado' ? 'Publicado' : 'Borrador'}`;
+      function actualizarEstado() {
+        const { hora, operaHoy } = horarioLocalTianguis(t);
+        const abierto = horarioValido && operaHoy && hora >= t.apertura && hora < t.cierre;
+        const texto = abierto ? 'Abierto' : 'Cerrado';
+        if (estado.textContent === texto) return;
+        estado.textContent = texto;
+        estado.className = `mini-estado ${abierto ? 'abierto' : 'cerrado'}`;
+      }
 
-          contenido.append(
-              titulo,
-              datos
-          );
+      contenido.append(nombre, dias, horario, estado);
+      actualizarEstado();
+      const popup = new Popup({
+        closeButton: false, closeOnClick: false, offset: pin ? 20 : 12,
+        maxWidth: '246px', className: 'popup-tianguis'
+      }).setLngLat(ancla).setDOMContent(contenido).addTo(mapa!);
+      pin?.setAttribute('aria-describedby', idFicha);
+      ficha = { popup, id: t.id, pin, reloj: window.setInterval(actualizarEstado, 5000) };
+    }
 
-          popup?.remove();
-          popup = new Popup({
-            offset: 25
-          })
-              .setLngLat(p)
-              .setDOMContent(contenido)
-              .addTo(m);
-        }
-    );
+    function buscarPin(elemento: EventTarget | null) {
+      return elemento instanceof Element ? elemento.closest<HTMLElement>('.pin-tianguis') : null;
+    }
 
-    pinRef.current = pin;
+    function coordenadaCanvas(x: number, y: number): Coordenada {
+      const rect = canvas.getBoundingClientRect();
+      return [x - rect.left, y - rect.top];
+    }
 
+    function mercadoEn(punto: Coordenada) {
+      if (!puedeCambiarActivo() || mapa!.isMoving() ||
+          Date.now() < ignorarClickContextualRef.current) return undefined;
+      if (nivel === 'puestos' && mapa!.queryRenderedFeatures(punto, {
+        layers: ['puestos-relleno', 'referencia-puestos-relleno']
+      }).length) return undefined;
+      const id = mapa!.queryRenderedFeatures(punto, { layers: CAPAS_MANCHA })[0]?.properties?.tianguisId;
+      return typeof id === 'string' ? mercados.get(id) : undefined;
+    }
+
+    function mostrarEn(punto: Coordenada, destino: EventTarget | null) {
+      if (!puedeCambiarActivo() || mapa!.isMoving() ||
+          Date.now() < ignorarClickContextualRef.current) {
+        cerrar();
+        return undefined;
+      }
+      const pin = buscarPin(destino);
+      if (pin) {
+        const t = mercados.get(pin.dataset.tianguisId ?? '');
+        if (t) mostrar(t, coord(turf.pointOnFeature(poligono(t.vertices)).geometry.coordinates), pin);
+        return t;
+      }
+      const t = destino === canvas ? mercadoEn(punto) : undefined;
+      if (t) {
+        const posicion = mapa!.unproject(punto);
+        mostrar(t, [posicion.lng, posicion.lat]);
+      } else {
+        cerrar();
+      }
+      return t;
+    }
+
+    function moverCursor(e: PointerEvent) {
+      if (e.pointerType === 'touch') return;
+      if (e.buttons) cerrar();
+      else mostrarEn(coordenadaCanvas(e.clientX, e.clientY), e.target);
+    }
+
+    function enfocarPin(e: FocusEvent) {
+      if (buscarPin(e.target)?.matches(':focus-visible')) mostrarEn([0, 0], e.target);
+    }
+
+    function dobleClic(e: MapMouseEvent) {
+      if (nivel !== 'manchas' || e.originalEvent.target !== canvas) return;
+      const t = mercadoEn([e.point.x, e.point.y]);
+      if (t) elegirTianguis(t.id);
+    }
+
+    function iniciarToque(e: TouchEvent) {
+      if (e.touches.length !== 1) {
+        cancelarToque();
+        return;
+      }
+      inicio = [e.touches[0].clientX, e.touches[0].clientY];
+    }
+
+    function cancelarToque() {
+      inicio = null;
+      primerToque = null;
+    }
+
+    function esToqueCorto(toque: Touch | undefined) {
+      return !!inicio && !!toque &&
+        Math.hypot(toque.clientX - inicio[0], toque.clientY - inicio[1]) <= TOL_PULSACION;
+    }
+
+    function moverToque(e: TouchEvent) {
+      if (e.touches.length !== 1 || !esToqueCorto(e.touches[0])) cancelarToque();
+    }
+
+    function terminarToque(e: TouchEvent) {
+      const toque = e.changedTouches[0];
+      if (e.touches.length || !esToqueCorto(toque)) {
+        cancelarToque();
+        return;
+      }
+      inicio = null;
+      const punto = coordenadaCanvas(toque.clientX, toque.clientY);
+      const t = mostrarEn(punto, e.target);
+      if (!t) {
+        primerToque = null;
+        return;
+      }
+
+      // Evita que el navegador convierta el primer toque sobre el pin en un clic de acercamiento.
+      if (e.cancelable) e.preventDefault();
+      const instante = performance.now();
+      if (primerToque?.id === t.id && instante - primerToque.instante <= 350 &&
+          Math.hypot(punto[0] - primerToque.punto[0], punto[1] - primerToque.punto[1]) <= 28) {
+        primerToque = null;
+        if (nivel === 'pins') encuadrarTianguis([t], 'manchas');
+        if (nivel === 'manchas') elegirTianguis(t.id);
+        return;
+      }
+      primerToque = { id: t.id, punto, instante };
+    }
+
+    function pulsarPuntero(e: PointerEvent) {
+      if (e.pointerType !== 'touch') cerrar();
+    }
+
+    function tecla(e: KeyboardEvent) {
+      if (e.key === 'Escape') cerrar();
+    }
+
+    mapa.on('dblclick', dobleClic);
+    mapa.on('movestart', cerrar);
+    mapa.on('contextmenu', cerrar);
+    contenedor.addEventListener('pointermove', moverCursor);
+    contenedor.addEventListener('pointerleave', cerrar);
+    contenedor.addEventListener('pointerdown', pulsarPuntero);
+    contenedor.addEventListener('focusin', enfocarPin);
+    contenedor.addEventListener('focusout', cerrar);
+    contenedor.addEventListener('touchstart', iniciarToque, { passive: true });
+    contenedor.addEventListener('touchmove', moverToque, { passive: true });
+    contenedor.addEventListener('touchend', terminarToque, { passive: false });
+    contenedor.addEventListener('touchcancel', cancelarToque);
+    document.addEventListener('keydown', tecla);
     return () => {
-      popup?.remove();
-      pin.remove();
+      cerrar();
+      mapa.off('dblclick', dobleClic);
+      mapa.off('movestart', cerrar);
+      mapa.off('contextmenu', cerrar);
+      contenedor.removeEventListener('pointermove', moverCursor);
+      contenedor.removeEventListener('pointerleave', cerrar);
+      contenedor.removeEventListener('pointerdown', pulsarPuntero);
+      contenedor.removeEventListener('focusin', enfocarPin);
+      contenedor.removeEventListener('focusout', cerrar);
+      contenedor.removeEventListener('touchstart', iniciarToque);
+      contenedor.removeEventListener('touchmove', moverToque);
+      contenedor.removeEventListener('touchend', terminarToque);
+      contenedor.removeEventListener('touchcancel', cancelarToque);
+      document.removeEventListener('keydown', tecla);
     };
-
-  }, [
-    listo,
-    proyecto.tianguis,
-    modo,
-    formularioAbierto
-  ]);
+  }, [listo, nivel, ajustandoTrazado, moduloAdmin, menuContextual, fichaPuestoId, trasladoId, proyecto]);
 
   // ------------------------------------------------
   // AGREGAR PUESTO
@@ -4674,15 +4781,16 @@ function App() {
         ? ` ${cruzados.length} puesto(s) fusionado(s) también ocupan otra fila: ` +
           'se recuperarán como puestos independientes las partes de la fila conservada.'
         : '';
-    if (!window.confirm(`¿Eliminar ${nombreCarrilEspacial(proyectoRef.current.tianguis,c,carril)} de la cuadra ${referenciasCuadras(proyectoRef.current.tianguis,proyectoRef.current.cuadras).get(c.id)?.codigo ?? c.id}? ` +
-        `Se eliminarán los espacios de ${afectados.length} puesto(s) en este carril.` + detalle)) return;
+    const asignados=afectados.filter(p=>p.comercianteId).length;
+    if (afectados.length && !window.confirm(`¿Eliminar ${nombreCarrilEspacial(proyectoRef.current.tianguis,c,carril)} de la cuadra ${referenciasCuadras(proyectoRef.current.tianguis,proyectoRef.current.cuadras).get(c.id)?.codigo ?? c.id}? ` +
+        `Se eliminarán los espacios de ${afectados.length} puesto(s) y ${asignados} asignación(es) comercial(es) en este carril. Los catálogos se conservan.` + detalle)) return;
     actualizarCuadra(id, actual => ({
       ...actual,
       carrilesDesactivados: [...new Set([...actual.carrilesDesactivados, carril])],
       puestos: puestosSinCarril(actual.puestos, carril)
     }));
     setSeleccionados([]);
-    setMensaje(`Carril ${nombreCarrilEspacial(proyectoRef.current.tianguis,c,carril)} eliminado. Puedes restaurarlo vacío desde el panel.`);
+    setMensaje(`Carril ${nombreCarrilEspacial(proyectoRef.current.tianguis,c,carril)} eliminado. Puedes deshacer para recuperar los puestos o restaurarlo vacío desde el panel.`);
   }
 
   function restaurarCarril(id: string, carril: CarrilBase) {
@@ -4701,7 +4809,7 @@ function App() {
     const c = proyectoRef.current.cuadras.find(x => x.id === id);
     if (!c) return;
     setMenuContextual(null);
-    if (!window.confirm(`¿Eliminar la cuadra ${c.id} completa? Se eliminarán sus ${c.puestos.length} puestos, carriles y guías. Puedes deshacer esta operación.`)) return;
+    if (!window.confirm(`¿Eliminar la cuadra ${referenciasCuadras(proyectoRef.current.tianguis,proyectoRef.current.cuadras).get(c.id)?.codigo ?? c.id} completa? Se eliminarán sus ${c.puestos.length} puestos, carriles y guías. Puedes deshacer esta operación.`)) return;
     cambiarProyecto(p => ({ ...p, cuadras: p.cuadras.filter(x => x.id !== id) }));
     setCuadraId(actual => actual === id ? proyectoRef.current.cuadras[0]?.id ?? null : actual);
     setSeleccionados([]);
@@ -4968,6 +5076,7 @@ function App() {
         !listo ||
         !m ||
         !c ||
+        nivel !== 'puestos' ||
         modo !== 'ninguno'
     ) {
       return;
@@ -5362,6 +5471,7 @@ function App() {
     proyecto,
     anchoCalle,
     modo,
+    nivel,
     seleccionados
   ]);
 
@@ -5554,7 +5664,7 @@ function App() {
     const actuales=ejesDe(proyectoRef.current.tianguis);
     const anterior=actuales.find(e=>e.id===ejeEdicionRef.current);
     let n=1; while(actuales.some(e=>e.codigo===codigoEje(n))) n++;
-    const eje: EjeComercial={id:anterior?.id ?? crypto.randomUUID(),codigo:anterior?.codigo ?? codigoEje(n),nombre:nombreEje.trim(),vertices:v.map((p):Coordenada=>[...p])};
+    const eje: EjeComercial={id:anterior?.id ?? nuevoUUID(),codigo:anterior?.codigo ?? codigoEje(n),nombre:nombreEje.trim(),vertices:v.map((p):Coordenada=>[...p])};
     cambiarProyecto(p=>p.tianguis?{...p,tianguis:{...p.tianguis,ejes:anterior?actuales.map(e=>e.id===eje.id?eje:e):[...actuales,eje]}}:p,false);
     ejeSeleccionadoRef.current=eje.id; setEjeSeleccionado(eje.id);
     cancelarDibujo(); setMensaje(`Eje ${eje.codigo} guardado. Las cuadras conservan su geometría.`);
@@ -5616,13 +5726,13 @@ function App() {
 
   useEffect(()=>{
     const m=mapaRef.current;
-    if(!listo || !m || !mostrarEjes || modo!=='ninguno' || zoom<16)return;
+    if(!listo || !m || !mostrarEjes || modo!=='ninguno' || nivel!=='puestos')return;
     const etiquetas=proyecto.cuadras.map(c=>{
       const el=document.createElement('span');el.textContent=referencias.get(c.id)?.codigo??c.id;
       Object.assign(el.style,{pointerEvents:'none',font:'600 11px var(--editor-font)',background:'#fffE',color:'#1e3a8a',border:'1px solid #bfdbfe',borderRadius:'3px',padding:'2px 4px'});
       return new Marker({element:el,anchor:'bottom',offset:[0,-8]}).setLngLat(centroCuadra(c)).addTo(m);
     });return()=>etiquetas.forEach(m=>m.remove());
-  },[listo,proyecto,modo,mostrarEjes,zoom]);
+  },[listo,proyecto,modo,mostrarEjes,nivel]);
 
   function comenzarPerimetro() {
     if (!puedeCambiarActivo()) return;
@@ -5716,11 +5826,12 @@ function App() {
     const esNuevo = creandoTianguis;
     if (!esNuevo && !actual.tianguis) return;
     const t: Tianguis = {
-      id: esNuevo ? `T${numeroTianguisRef.current + 1}` : actual.tianguis!.id,
+      id: esNuevo ? nuevoUUID() : actual.tianguis!.id,
+      codigo: esNuevo ? `T${String(numeroTianguisRef.current + 1).padStart(2,'0')}` : actual.tianguis!.codigo,
       nombre, descripcion: form.descripcion, dias: [...form.dias],
       apertura: form.apertura, cierre: form.cierre, vertices: v,
       estado: esNuevo ? 'borrador' : actual.tianguis!.estado,
-      ejes: esNuevo ? [ejeInicial()] : ejesDe(actual.tianguis)
+      ejes: esNuevo ? [{...ejeInicial(),id:nuevoUUID()}] : ejesDe(actual.tianguis)
     };
     const aplicado = cambiarProyecto(p => esNuevo ? incorporarDistribucion(p, t) : { ...p, tianguis: t }, false);
     // Guardar los mismos datos al editar es una operación válida sin cambio.
@@ -5732,20 +5843,7 @@ function App() {
     setPerimetroPendiente(null);
     setFormularioAbierto(false);
 
-    const b = turf.bbox(
-        poligono(v)
-    );
-
-    mapaRef.current?.fitBounds(
-        [
-          [b[0], b[1]],
-          [b[2], b[3]]
-        ],
-        {
-          padding: 80,
-          maxZoom: 17.5
-        }
-    );
+    encuadrarTianguis([t], 'puestos');
 
     setMensaje(
         `Tianguis «${nombre}» guardado.`
@@ -5881,11 +5979,70 @@ function App() {
             ref={contenedorRef}
             className="map-container"
         />
+        <style>{`
+          .popup-tianguis,
+          .popup-tianguis .maplibregl-popup-content { pointer-events: none; }
+          .ficha-mapa-tianguis {
+            display: grid;
+            gap: 3px;
+            font: 12px/1.4 var(--editor-font), system-ui, sans-serif;
+            color: #26332F;
+            overflow-wrap: anywhere;
+          }
+          .ficha-mapa-tianguis strong { font-size: 13px; }
+          .ficha-mapa-tianguis .mini-estado { margin-top: 3px; font-weight: 650; }
+          .map-container .pin-tianguis {
+            --pin-color: #52677B;
+            width: 34px;
+            height: 34px;
+            padding: 0;
+            border: 0;
+            border-radius: 50%;
+            background: transparent;
+            cursor: pointer;
+          }
+          .map-container .pin-tianguis-activo { --pin-color: #16876B; }
+          .pin-tianguis::before, .pin-tianguis::after {
+            content: '';
+            position: absolute;
+            pointer-events: none;
+          }
+          .pin-tianguis::before {
+            inset: 5px;
+            border: 2px solid var(--pin-color);
+            border-radius: 50%;
+            animation: onda-tianguis 2.3s ease-out infinite;
+          }
+          .pin-tianguis::after {
+            width: 18px;
+            height: 18px;
+            top: 5px;
+            left: 6px;
+            border: 2px solid white;
+            border-radius: 50% 50% 50% 0;
+            background: var(--pin-color);
+            transform: rotate(-45deg);
+            box-shadow: 0 1px 4px #172B3D55;
+          }
+          .pin-tianguis:focus-visible { outline: 2px solid #1F4C71; outline-offset: 2px; }
+          @keyframes onda-tianguis {
+            0% { transform: scale(0.85); opacity: 0.65; }
+            85%, 100% { transform: scale(2.2); opacity: 0; }
+          }
+          @media (prefers-reduced-motion: reduce) {
+            .pin-tianguis::before { animation: none; opacity: 0.45; }
+          }
+        `}</style>
 
         {accionComercial && moduloAdmin==='mapa' && <div role="status" style={{position:'absolute',top:16,left:'50%',transform:'translateX(-50%)',zIndex:11,background:'#fff',padding:'10px 14px',borderRadius:10,boxShadow:'0 2px 12px #0003',display:'flex',gap:12,alignItems:'center',maxWidth:'calc(100vw - 32px)'}}><span>{accionComercial.tipo==='trasladar'?'Trasladar':'Intercambiar'} información: selecciona el puesto de destino.<small style={{display:'block',color:'#475569'}}>{mensaje}</small></span><button type="button" onClick={()=>{cancelarAccionComercial();setMensaje('Operación cancelada.');}}>Cancelar</button></div>}
         {moduloAdmin !== 'mapa' && <div className="fondo-modulo-admin" aria-hidden="true" />}
         <aside className={`panel-laboratorio${moduloAdmin !== 'mapa' ? ' panel-catalogo' : ''}`}>
           <h2>Marchantitos</h2>
+          <div role="status" style={{fontSize:11,lineHeight:1.4,padding:'5px 7px',marginTop:4,borderRadius:6,background:guardadoNube.estado.tipo==='error'||guardadoNube.estado.tipo==='conflicto'?'#fef2f2':'#edf4f0',color:guardadoNube.estado.tipo==='error'||guardadoNube.estado.tipo==='conflicto'?'#b42318':'#28654f',overflowWrap:'anywhere'}}>
+            {guardadoNube.estado.mensaje}
+            {guardadoNube.estado.tipo==='error' && <button type="button" onClick={()=>void guardadoNube.guardar()}>Reintentar guardado</button>}
+            {(guardadoNube.estado.tipo==='error'||guardadoNube.estado.tipo==='conflicto') && <button type="button" onClick={guardadoNube.descargarPendientes}>Descargar cambios pendientes</button>}
+          </div>
           <nav className="navegacion-admin" aria-label="Módulos de administración">
             <button type="button" aria-pressed={moduloAdmin === 'mapa'} disabled={modo !== 'ninguno' || formularioAbierto} onClick={() => cambiarModuloAdmin('mapa')}>Mapa</button>
             <button type="button" aria-pressed={moduloAdmin === 'categorias'} disabled={modo !== 'ninguno' || formularioAbierto} onClick={() => cambiarModuloAdmin('categorias')}>Categorías</button>
@@ -5989,7 +6146,7 @@ function App() {
                           background: activo ? '#DCEAFE' : 'transparent' }}>
                       <span style={{ display: 'block' }}>{activo ? '✓ ' : ''}{t.nombre}</span>
                       <span style={{ display: 'block', fontSize: 11, color: '#475569', marginTop: 2 }}>
-                        {t.dias.join(', ')} · {t.id} · {t.estado === 'publicado' ? 'Publicado' : 'Borrador'}
+                        {t.dias.join(', ')} · {t.codigo} · {t.estado === 'publicado' ? 'Publicado' : 'Borrador'}
                       </span>
                     </button>
                     <button type="button" disabled={bloquearCambio} aria-label={`Opciones de ${t.nombre}`} title="Opciones del tianguis"
@@ -6313,14 +6470,16 @@ function App() {
                             {!carrilesDe(cuadraActual).includes(carril) && ' (eliminado)'}
                   </span>
 
-                          {carrilesDe(cuadraActual).includes(carril) ? (
+                          {carrilesDe(cuadraActual).includes(carril) ? (<>
+                              <button type="button" title={`Eliminar ${nombreCarrilEspacial(proyecto.tianguis,cuadraActual,carril)}`} aria-label={`Eliminar ${nombreCarrilEspacial(proyecto.tianguis,cuadraActual,carril)}`}
+                                  style={{width:30,margin:0,padding:5,color:'#B42318'}} onClick={()=>eliminarCarril(cuadraActual.id,carril)}>−</button>
                               <button
                                   style={{ width: 35, margin: 0, padding: 5 }}
                                   onClick={() => agregarPuesto(cuadraActual.id, carril)}
                               >
                                 +
                               </button>
-                          ) : (
+                          </>) : (
                               <button
                                   style={{ width: 'auto', margin: 0, padding: 5 }}
                                   onClick={() => restaurarCarril(cuadraActual.id, carril)}
@@ -6486,14 +6645,16 @@ function App() {
           </select>
           {modoColor === 'categorias' && <p className="leyenda-neutra"><span className="catalogo-muestra" style={{backgroundColor: COLOR_SIN_CATEGORIA}}/>Sin categoría</p>}
           <p className="leyenda-neutra"><span className="catalogo-muestra muestra-inactiva"/>Puesto inactivo</p>
+          <label className="opcion-check"><input type="checkbox" checked={mostrarDuplicados} onChange={e=>setMostrarDuplicados(e.target.checked)}/> Resaltar comerciantes repetidos ({duplicados.length} puestos)</label>
 
 
-          <label>Pitch: {pitch}°</label>
+          <label htmlFor="inclinacion-mapa">Inclinación: {pitch}°</label>
 
           <input
               type="range"
               min="0"
-              max="60"
+              max={PITCH_INICIAL}
+              id="inclinacion-mapa"
               value={pitch}
               onChange={e =>
                   setPitch(Number(e.target.value))
@@ -6735,6 +6896,7 @@ function App() {
               ))}
               </>) : (<>
               <button style={estiloOpcionMenu} onClick={() => editarCallesCuadra(cuadraActual)}>Editar calle y entrecalles</button>
+              {carrilesDe(cuadraActual).filter(c=>c==='Perimetral A'||c==='Perimetral B').map(carril=><button key={carril} style={{...estiloOpcionMenu,color:'#B42318'}} onClick={()=>eliminarCarril(cuadraActual.id,carril)}>Eliminar solo {nombreCarrilEspacial(proyecto.tianguis,cuadraActual,carril)}</button>)}
               <label style={{display:'block',padding:'4px 8px',color:'#475569'}}>Cambiar de eje comercial</label>
               <select style={{width:'100%',padding:5,boxSizing:'border-box'}} value={cuadraActual.ejeId ?? EJE_INICIAL}
                   onChange={e=>{cambiarDatosCuadra(cuadraActual.id,{ejeId:e.target.value});setMenuContextual(null);}}>
@@ -6778,6 +6940,7 @@ function App() {
               </div>
               {proyecto.tianguis && <FormularioComercialPuesto key={puestoFicha.id} puesto={puestoFicha} tianguis={proyecto.tianguis}
                 categorias={categorias} comerciantes={registroComerciantes.datos} sugerenciasGlobales={sugerenciasGlobales} errorCatalogos={!!(catalogoInicial.error || comerciantesInicial.error)}
+                confirmarAsignacion={id=>confirmarAsignacionDuplicada(puestoFicha.id,id)}
                 crearComerciante={crearComercianteDesdeFicha} codigoNuevo={codigoComerciante(registroComerciantes.siguiente)} ubicacion={<>
               <dl style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '12px 16px', margin: 0}}>
                 {[
@@ -7005,4 +7168,18 @@ function App() {
   );
 }
 
-export default App;
+// No se monta el editor hasta haber leído correctamente la fuente oficial.
+export default function App() {
+  const [nube,setNube]=useState<EditorNube|null>(null);
+  const [error,setError]=useState('');
+  const [intento,setIntento]=useState(0);
+  useEffect(()=>{
+    let vigente=true;
+    void cargarEditor().then(d=>{if(vigente)setNube(d);}).catch(e=>{if(vigente)setError(e instanceof Error?e.message:String(e));});
+    return()=>{vigente=false;};
+  },[intento]);
+  if(nube)return <Editor nube={nube}/>;
+  return <main className="acceso-admin"><section className="acceso-tarjeta"><h1>Marchantitos</h1>
+    {error?<><p role="alert">No se pudo cargar el editor: {error}</p><button onClick={()=>{setError('');setIntento(i=>i+1);}}>Reintentar</button></>:<p role="status">Cargando datos de Supabase…</p>}
+  </section></main>;
+}
