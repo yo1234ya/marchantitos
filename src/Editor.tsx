@@ -97,6 +97,8 @@ export type Tianguis = {
   codigo: string;
   nombre: string;
   descripcion: string;
+  colonia?: string;
+  municipio?: string;
   estado: EstadoTianguis;
   ejes?: EjeComercial[];
   dias: string[];
@@ -1494,11 +1496,12 @@ function EditorComerciante({inicial,codigo,categorias,sugerenciasGlobales,prefij
     <div className="ficha-acciones ficha-pie"><button type="button" onClick={cancelar}>Cancelar</button><button type="submit" className="ficha-guardar">Guardar comerciante</button></div>
   </form>;
 }
-function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes, sugerenciasGlobales, errorCatalogos, guardar, cancelar, ubicacion, crearComerciante, codigoNuevo, confirmarAsignacion }: {
+function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes, sugerenciasGlobales, errorCatalogos, guardar, cancelar, ubicacion, crearComerciante, codigoNuevo, confirmarAsignacion, puestosPorComerciante }: {
   puesto: Puesto; tianguis: Tianguis; categorias: CategoriaComercial[]; comerciantes: Comerciante[];
   sugerenciasGlobales: string[]; errorCatalogos: boolean; guardar: (datos: DatosComerciales) => boolean; cancelar: () => void;
   ubicacion:ReactNode;crearComerciante:(d:EdicionComerciante)=>Comerciante;codigoNuevo:string;
   confirmarAsignacion:(id:string)=>boolean;
+  puestosPorComerciante: ReadonlyMap<string, Puesto[]>;
 }) {
   const [datos, setDatos] = useState<DatosComerciales>(() => ({...perfilPropio(puesto),comercianteId:puesto.comercianteId,heredarComerciante:heredaComerciante(puesto),fuenteHorario:fuenteHorarioSolicitada(puesto,comerciantes),aperturaParticular:puesto.aperturaParticular??'',cierreParticular:puesto.cierreParticular??'',activo:puestoActivo(puesto)}));
   const [busqueda,setBusqueda]=useState('');const [error,setError]=useState('');const [creando,setCreando]=useState(false);
@@ -1533,7 +1536,24 @@ function FormularioComercialPuesto({ puesto, tianguis, categorias, comerciantes,
         <button type="button" ref={selectorBoton} className="selector-comerciante-boton" aria-expanded={selectorAbierto} aria-controls="selector-comerciante-opciones" onClick={()=>setSelectorAbierto(v=>!v)}><span>{asignado?`${asignado.codigo} · ${asignado.nombre}`:datos.comercianteId?'Registro no disponible':'Sin comerciante asignado'}</span><span aria-hidden="true">⌄</span></button>
         {selectorAbierto&&<div className="selector-comerciante-desplegado" id="selector-comerciante-opciones">
           <input ref={selectorBusqueda} type="search" aria-label="Buscar comerciante" placeholder="Buscar nombre, alias o código…" value={busqueda} onChange={e=>setBusqueda(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();if(resultados.length===1)asignar(resultados[0].id);}}}/>
-          <div className="ficha-resultados selector-comerciante-lista"><button type="button" aria-pressed={!datos.comercianteId} onClick={()=>asignar('')}>Sin comerciante asignado</button>{resultados.map(c=><button type="button" key={c.id} aria-pressed={datos.comercianteId===c.id} onClick={()=>asignar(c.id)}>{c.codigo} · {c.nombre}</button>)}{!resultados.length&&<p className="nota">No se encontraron comerciantes. Puedes registrar uno nuevo.</p>}</div>
+          <p className="nota"><span aria-hidden="true">✓ </span>Ya tiene un puesto asignado en este tianguis.</p>
+          <div className="ficha-resultados selector-comerciante-lista">
+            <button type="button" aria-pressed={!datos.comercianteId} onClick={()=>asignar('')}>Sin comerciante asignado</button>
+            {resultados.map(c => {
+              const cantidad = puestosPorComerciante.get(c.id)?.length ?? 0;
+              const nombre = `${c.codigo} · ${c.nombre}`;
+              const detalle = cantidad === 1 ? '1 puesto asignado en este tianguis' : `${cantidad} puestos asignados en este tianguis`;
+              return <button type="button" key={c.id} aria-pressed={datos.comercianteId===c.id}
+                aria-label={cantidad ? `${nombre}, ${detalle}` : undefined} title={cantidad ? detalle : undefined}
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+                onClick={()=>asignar(c.id)}>
+                <span style={{ minWidth: 0 }}>{nombre}</span>
+                {cantidad > 0 && <span aria-hidden="true"
+                  style={{ color: '#16634B', background: '#E1F1E8', borderRadius: 12, padding: '0 6px', fontWeight: 700, flexShrink: 0 }}>✓</span>}
+              </button>;
+            })}
+            {!resultados.length && <p className="nota">No se encontraron comerciantes. Puedes registrar uno nuevo.</p>}
+          </div>
         </div>}
       </div>
       <button type="button" disabled={errorCatalogos} onClick={()=>{if(hayPendientes()){setError('Agrega o borra los textos pendientes antes de registrar un comerciante.');return;}setSelectorAbierto(false);setCreando(true);}}>+ Registrar nuevo comerciante</button>
@@ -1840,15 +1860,17 @@ function Editor({ nube }: {nube: EditorNube}) {
   const asignaciones = useMemo(() => moduloAdmin === 'comerciantes' ? asignacionesComerciales(proyecto, registroComerciantes.datos) : [], [proyecto, moduloAdmin, registroComerciantes.datos]);
   const [modoColor, setModoColor] = useState<ModoColorPuestos>('categorias');
   const [mostrarDuplicados,setMostrarDuplicados]=useState(true);
-  const duplicados=useMemo(()=>{
-    const grupos=new Map<string,Puesto[]>();
+  const puestosPorComerciante = useMemo(() => {
+    const grupos = new Map<string, Puesto[]>();
     for(const c of proyecto.cuadras) for(const p of c.puestos) {
       if(!p.comercianteId)continue;
       const grupo=grupos.get(p.comercianteId)??[];
       grupo.push(p);grupos.set(p.comercianteId,grupo);
     }
-    return [...grupos.values()].filter(g=>g.length>1).flatMap(g=>g.map(p=>p.id));
-  },[proyecto.cuadras]);
+    return grupos;
+  }, [proyecto.cuadras]);
+  const duplicados = useMemo(() => [...puestosPorComerciante.values()].filter(grupo => grupo.length > 1)
+      .flatMap(grupo => grupo.map(puesto => puesto.id)), [puestosPorComerciante]);
   const historialRef = useRef<{ anteriores: Proyecto[]; siguientes: Proyecto[] }>({
     anteriores: [], siguientes: []
   });
@@ -1929,6 +1951,8 @@ function Editor({ nube }: {nube: EditorNube}) {
   const [form, setForm] = useState({
     nombre: '',
     descripcion: '',
+    colonia: '',
+    municipio: '',
     dias: ['Domingo'],
     apertura: '07:00',
     cierre: '16:00'
@@ -2798,6 +2822,7 @@ function Editor({ nube }: {nube: EditorNube}) {
         'cuadras-hitbox',
         'carriles-hitbox',
         'puestos',
+        'puestos-asignados',
         'irregular-arrastre',
         'puesto-arrastre',
         'divisiones'
@@ -2833,6 +2858,27 @@ function Editor({ nube }: {nube: EditorNube}) {
         tramaInactiva[i+3]=(x+y)%8<2?185:0;
       }
       mapa.addImage('trama-puesto-inactivo',{width:8,height:8,data:tramaInactiva});
+
+      const iconoAsignado = document.createElement('canvas');
+      iconoAsignado.width = iconoAsignado.height = 36;
+      const lapiz = iconoAsignado.getContext('2d');
+      if (lapiz) {
+        lapiz.beginPath();
+        lapiz.arc(18, 18, 15, 0, 2 * Math.PI);
+        lapiz.fillStyle = '#16634B';
+        lapiz.fill();
+        lapiz.strokeStyle = '#FFFFFF';
+        lapiz.lineWidth = 3;
+        lapiz.stroke();
+        lapiz.beginPath();
+        lapiz.moveTo(11, 18);
+        lapiz.lineTo(16, 23);
+        lapiz.lineTo(25, 13);
+        lapiz.lineCap = 'round';
+        lapiz.lineJoin = 'round';
+        lapiz.stroke();
+        mapa.addImage('puesto-asignado', lapiz.getImageData(0, 0, 36, 36), { pixelRatio: 2 });
+      }
       for (const source of ['referencia-mancha', 'mancha']) {
         mapa.addLayer({
           id: `${source}-sombra`,
@@ -3047,6 +3093,15 @@ function Editor({ nube }: {nube: EditorNube}) {
         }
       });
 
+      mapa.addLayer({
+        id: 'puestos-asignados', type: 'symbol', source: 'puestos-asignados', minzoom: ZOOM_PUESTOS,
+        layout: {
+          'icon-image': 'puesto-asignado',
+          'icon-size': ['interpolate', ['linear'], ['zoom'], ZOOM_PUESTOS, 0.7, 20, 1],
+          'icon-padding': 1
+        }
+      });
+
       // ---------------------------------------
       // DIVISIONES ENTRE PUESTOS
       // ---------------------------------------
@@ -3151,6 +3206,7 @@ function Editor({ nube }: {nube: EditorNube}) {
         mapa.setPaintProperty('puestos-borde','line-opacity',ids.length?['case',ocultar,0,1]:1);
         mapa.setPaintProperty('puestos-seleccionados','line-opacity',ids.length?['case',ocultar,0,1]:1);
         mapa.setPaintProperty('puestos-inactivos-trama','fill-opacity',ids.length?['case',ocultar,0,1]:1);
+        mapa.setPaintProperty('puestos-asignados','icon-opacity',ids.length?['case',ocultar,0,1]:1);
         mapa.setPaintProperty('divisiones-visibles','line-opacity',pid?0:1);
       }
       function cancelarAnimacionVista(){
@@ -4138,7 +4194,8 @@ function Editor({ nube }: {nube: EditorNube}) {
               carril: p.carril,
               referencia: referenciaPuesto(p.id),
               color: colorPuesto(p, modoColor, categorias, registroComerciantes.datos),
-              activo: puestoActivo(p)
+              activo: puestoActivo(p),
+              asignado: !!p.comercianteId
             };
 
             return figura;
@@ -4149,6 +4206,13 @@ function Editor({ nube }: {nube: EditorNube}) {
         'puestos',
         turf.featureCollection(figuras)
     );
+    poner('puestos-asignados', turf.featureCollection(figuras.flatMap(figura => {
+      const { id, asignado } = figura.properties ?? {};
+      if (!asignado) return [];
+      const punto = turf.pointOnFeature(figura);
+      punto.properties = { id };
+      return [punto];
+    })));
 
     // ---------------------------------------
     // DIVISIONES EDITABLES
@@ -5492,6 +5556,8 @@ function Editor({ nube }: {nube: EditorNube}) {
     setForm({
       nombre: '',
       descripcion: '',
+      colonia: '',
+      municipio: '',
       dias: [filtroDia === 'todos' ? 'Domingo' : filtroDia],
       apertura: '07:00',
       cierre: '16:00'
@@ -5534,6 +5600,7 @@ function Editor({ nube }: {nube: EditorNube}) {
       id: esNuevo ? nuevoUUID() : actual.tianguis!.id,
       codigo: esNuevo ? `T${String(numeroTianguisRef.current + 1).padStart(2,'0')}` : actual.tianguis!.codigo,
       nombre, descripcion: form.descripcion, dias: [...form.dias],
+      colonia: form.colonia.trim(), municipio: form.municipio.trim(),
       apertura: form.apertura, cierre: form.cierre, vertices: v,
       estado: esNuevo ? 'borrador' : actual.tianguis!.estado,
       ejes: esNuevo ? [{...ejeInicial(),id:nuevoUUID()}] : ejesDe(actual.tianguis)
@@ -5626,6 +5693,8 @@ function Editor({ nube }: {nube: EditorNube}) {
     setForm({
       nombre: t.nombre,
       descripcion: t.descripcion,
+      colonia: t.colonia ?? '',
+      municipio: t.municipio ?? '',
       dias: [...t.dias],
       apertura: t.apertura,
       cierre: t.cierre
@@ -6297,6 +6366,7 @@ function Editor({ nube }: {nube: EditorNube}) {
           </select>
           {modoColor === 'categorias' && <p className="leyenda-neutra"><span className="catalogo-muestra" style={{backgroundColor: COLOR_SIN_CATEGORIA}}/>Sin categoría</p>}
           <p className="leyenda-neutra"><span className="catalogo-muestra muestra-inactiva"/>Puesto inactivo</p>
+          <p className="nota"><span aria-hidden="true">✓ </span>Puesto con comerciante asignado.</p>
           <label className="opcion-check"><input type="checkbox" checked={mostrarDuplicados} onChange={e=>setMostrarDuplicados(e.target.checked)}/> Resaltar comerciantes repetidos ({duplicados.length} puestos)</label>
 
 
@@ -6592,6 +6662,7 @@ function Editor({ nube }: {nube: EditorNube}) {
               </div>
               {proyecto.tianguis && <FormularioComercialPuesto key={puestoFicha.id} puesto={puestoFicha} tianguis={proyecto.tianguis}
                 categorias={categorias} comerciantes={registroComerciantes.datos} sugerenciasGlobales={sugerenciasGlobales} errorCatalogos={!!(catalogoInicial.error || comerciantesInicial.error)}
+                puestosPorComerciante={puestosPorComerciante}
                 confirmarAsignacion={id=>confirmarAsignacionDuplicada(puestoFicha.id,id)}
                 crearComerciante={crearComercianteDesdeFicha} codigoNuevo={codigoComerciante(registroComerciantes.siguiente)} ubicacion={<>
               <dl style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '12px 16px', margin: 0}}>
@@ -6753,6 +6824,13 @@ function Editor({ nube }: {nube: EditorNube}) {
                   </div>
                 </div>
 
+                <label htmlFor="tianguis-colonia">Colonia (opcional)</label>
+                <input id="tianguis-colonia" style={inputStyle} maxLength={120} value={form.colonia}
+                    onChange={e => setForm(f => ({ ...f, colonia: e.target.value }))} />
+                <label htmlFor="tianguis-municipio">Municipio (opcional)</label>
+                <input id="tianguis-municipio" style={inputStyle} maxLength={120} value={form.municipio}
+                    onChange={e => setForm(f => ({ ...f, municipio: e.target.value }))} />
+
                 <label
                     style={{
                       display: 'block',
@@ -6840,7 +6918,7 @@ const ALTURA_ALERO = 2.17;
 const ALTURA_ALERO_BANQUETA = 1.80;
 
 type PiezaToldo = {
-  geometria: ReturnType<typeof poligono>['geometry'];
+  geometria: ReturnType<typeof unirPoligonosPuesto>['geometry'];
   base: number;
   altura: number;
   acabado: 'lona' | 'poste' | 'mostrador' | 'tablero';
@@ -6889,83 +6967,106 @@ function disenarToldos(cuadra: Cuadra, guias: Guias, perimetro: ReturnType<typeo
       ] };
     }
 
-    const tramos = piezas(puesto).map(parte => {
-      const e = carriles[parte.carril];
-      const interpolar = (f: number): Linea => {
-        const t = Math.max(0, Math.min(1, f));
-        return [lerp(e.inicio[0], e.fin[0], t), lerp(e.inicio[1], e.fin[1], t)];
-      };
-      const a = interpolar(parte.desde);
-      const b = interpolar(parte.hasta);
-      const sentido = parte.carril === 'Perimetral A' ? 1 : parte.carril === 'Perimetral B' ? -1 : 0;
-      const alero = sentido ? ALTURA_ALERO_BANQUETA : ALTURA_ALERO;
-      const escalaAltura = sentido ? 0.8 : 1;
-      let entrada = a;
-      let salida = b;
-      if (sentido) {
-        const originalA: Linea = sentido === 1 ? a : [a[1], a[0]];
-        const originalB: Linea = sentido === 1 ? b : [b[1], b[0]];
-        entrada = originalA;
-        salida = originalB;
-        const extraA = agrandar(a, sentido);
-        const extraB = agrandar(b, sentido);
-        if (turf.distance(originalA[1], extraA[1], { units: 'meters' }) > 0.01 ||
-            turf.distance(originalB[1], extraB[1], { units: 'meters' }) > 0.01) {
-          const extension = poligonoEntreCortes([originalA[1], extraA[1]], [originalB[1], extraB[1]]);
-          if (turf.booleanWithin(extension, perimetro) &&
-              !irregulares.some(irregular => turf.booleanIntersects(extension, irregular))) {
-            entrada = extraA;
-            salida = extraB;
-          }
+    const partes = piezas(puesto);
+    if (!partes.length) return { base: turf.multiPolygon([]), techo: [], volumen: [] };
+
+    const fusionado = partes.length > 1;
+    let tramo: { carril: CarrilGeometrico; desde: number; hasta: number } = partes[0];
+    if (fusionado) {
+      const huellaFusion = figuraPuesto(cuadra, guias, puesto);
+      const carril = partes.every(parte => parte.carril === partes[0].carril)
+          ? partes[0].carril : 'Central fusionado';
+      const desde = Math.min(...partes.map(parte => parte.desde));
+      const hasta = Math.max(...partes.map(parte => parte.hasta));
+      const envolvente = poligonoEntreCortes(
+          seccion(cuadra, guias, desde)[carril], seccion(cuadra, guias, hasta)[carril]);
+      if (huellaFusion.geometry.type !== 'Polygon' ||
+          Math.abs(turf.area(envolvente) - turf.area(huellaFusion)) > 0.001) {
+        // Una fusión con entrantes conserva la lona continua sobre su contorno.
+        const alero = esCentral(carril) ? ALTURA_ALERO : ALTURA_ALERO_BANQUETA * 0.8;
+        const soportes = turf.flatten(huellaFusion).features.flatMap(figura => {
+          const exterior = turf.cleanCoords(figura).geometry.coordinates[0].slice(0, -1);
+          const centro = turf.pointOnFeature(figura).geometry.coordinates as Coordenada;
+          return exterior.flatMap(vertice => {
+            const punto = lerp(vertice as Coordenada, centro, 0.075);
+            const poste = turf.circle(punto, 0.12, { units: 'meters', steps: 4 });
+            if (!turf.booleanWithin(poste, figura)) return [];
+            return [{
+              geometria: poste.geometry, base: 0, altura: alero - 0.07, acabado: 'poste' as const
+            }];
+          });
+        });
+        return { base: huellaFusion, techo: [], volumen: [
+          ...soportes,
+          { geometria: huellaFusion.geometry, base: alero - 0.18, altura: alero, acabado: 'lona' as const }
+        ] };
+      }
+      tramo = { desde, hasta, carril };
+    }
+
+    const e = carriles[tramo.carril];
+    const interpolar = (f: number): Linea => {
+      const t = Math.max(0, Math.min(1, f));
+      return [lerp(e.inicio[0], e.fin[0], t), lerp(e.inicio[1], e.fin[1], t)];
+    };
+    const a = interpolar(tramo.desde);
+    const b = interpolar(tramo.hasta);
+    const sentido = tramo.carril === 'Perimetral A' ? 1 : tramo.carril === 'Perimetral B' ? -1 : 0;
+    const alero = sentido ? ALTURA_ALERO_BANQUETA : ALTURA_ALERO;
+    const escalaAltura = sentido ? 0.8 : 1;
+    let entrada = a;
+    let salida = b;
+    if (sentido) {
+      const originalA: Linea = sentido === 1 ? a : [a[1], a[0]];
+      const originalB: Linea = sentido === 1 ? b : [b[1], b[0]];
+      entrada = originalA;
+      salida = originalB;
+      const extraA = agrandar(a, sentido);
+      const extraB = agrandar(b, sentido);
+      if (turf.distance(originalA[1], extraA[1], { units: 'meters' }) > 0.01 ||
+          turf.distance(originalB[1], extraB[1], { units: 'meters' }) > 0.01) {
+        const extension = poligonoEntreCortes([originalA[1], extraA[1]], [originalB[1], extraB[1]]);
+        if (turf.booleanWithin(extension, perimetro) &&
+            !irregulares.some(irregular => turf.booleanIntersects(extension, irregular))) {
+          entrada = extraA;
+          salida = extraB;
         }
       }
-      const aPunto = (largo: number, fondo: number) =>
-        lerp(lerp(entrada[0], salida[0], largo), lerp(entrada[1], salida[1], largo), fondo);
-      const pieza = (esquinas: Coordenada[], base: number, altura: number, acabado: PiezaToldo['acabado']): PiezaToldo =>
-        ({
-          geometria: poligono(esquinas).geometry,
-          base: base * escalaAltura,
-          altura: altura * escalaAltura,
-          acabado
-        });
-
-      const largo = turf.distance(entrada[0], salida[0], { units: 'meters' });
-      const ancho = turf.distance(entrada[0], entrada[1], { units: 'meters' });
-      // Un puesto largo puede llevar varios módulos de lona con la misma ficha.
-      const modulos = Math.min(12, Math.max(1, Math.ceil(largo / 6)));
-      const largoModulo = largo / modulos;
-      const marcoX = Math.min(0.06, 0.11 / Math.max(largoModulo, 0.01));
-      const marcoY = Math.min(0.10, 0.09 / Math.max(ancho, 0.01));
-      const grosorX = Math.min(0.12, 0.20 / Math.max(largoModulo, 0.01));
-      const grosorY = Math.min(0.18, 0.21 / Math.max(ancho, 0.01));
-
-      const toldos = Array.from({ length: modulos }, (_, modulo) => {
-        const punto = (x: number, y: number) => aPunto((modulo + x) / modulos, y);
-        const rectangulo = (x1: number, x2: number, y1: number, y2: number):
-            [Coordenada, Coordenada, Coordenada, Coordenada] =>
-          [punto(x1, y1), punto(x2, y1), punto(x2, y2), punto(x1, y2)];
-        const postes = [marcoX, 1 - marcoX - grosorX].flatMap(x =>
-          [marcoY, 1 - marcoY - grosorY].map(y =>
-            pieza(rectangulo(x, x + grosorX, y, y + grosorY), 0, alero - 0.07, 'poste')));
-        const techo = rectangulo(marcoX / 2, 1 - marcoX / 2, marcoY / 2, 1 - marcoY / 2);
-        return {
-          techo: { esquinas: techo, alero, escalaAltura },
-          volumen: [
-            ...postes,
-            pieza(rectangulo(0.10, 0.90, 0.62, 0.86), 0, 0.82, 'mostrador'),
-            pieza(rectangulo(0.08, 0.92, 0.59, 0.89), 0.82, 0.91, 'tablero'),
-            pieza(techo, alero - 0.18, alero, 'lona')
-          ]
-        };
+    }
+    const punto = (largo: number, fondo: number) =>
+      lerp(lerp(entrada[0], salida[0], largo), lerp(entrada[1], salida[1], largo), fondo);
+    const pieza = (esquinas: Coordenada[], base: number, altura: number, acabado: PiezaToldo['acabado']): PiezaToldo =>
+      ({
+        geometria: poligono(esquinas).geometry,
+        base: base * escalaAltura,
+        altura: altura * escalaAltura,
+        acabado
       });
 
-      return { base: poligonoEntreCortes(entrada, salida), toldos };
-    });
+    const largo = turf.distance(entrada[0], salida[0], { units: 'meters' });
+    const ancho = turf.distance(entrada[0], entrada[1], { units: 'meters' });
+    const marcoX = Math.min(0.06, 0.11 / Math.max(largo, 0.01));
+    const marcoY = Math.min(0.10, 0.09 / Math.max(ancho, 0.01));
+    const grosorX = Math.min(0.12, 0.20 / Math.max(largo, 0.01));
+    const grosorY = Math.min(0.18, 0.21 / Math.max(ancho, 0.01));
 
+    const rectangulo = (x1: number, x2: number, y1: number, y2: number):
+        [Coordenada, Coordenada, Coordenada, Coordenada] =>
+      [punto(x1, y1), punto(x2, y1), punto(x2, y2), punto(x1, y2)];
+    const postes = [marcoX, 1 - marcoX - grosorX].flatMap(x =>
+      [marcoY, 1 - marcoY - grosorY].map(y =>
+        pieza(rectangulo(x, x + grosorX, y, y + grosorY), 0, alero - 0.07, 'poste')));
+    const techo = fusionado ? rectangulo(0, 1, 0, 1)
+        : rectangulo(marcoX / 2, 1 - marcoX / 2, marcoY / 2, 1 - marcoY / 2);
     return {
-      base: unirPoligonosPuesto(tramos.map(t => t.base)),
-      techo: tramos.flatMap(t => t.toldos.map(toldo => toldo.techo)),
-      volumen: tramos.flatMap(t => t.toldos.flatMap(toldo => toldo.volumen))
+      base: poligonoEntreCortes(entrada, salida),
+      techo: [{ esquinas: techo, alero, escalaAltura }],
+      volumen: [
+        ...postes,
+        pieza(rectangulo(0.10, 0.90, 0.62, 0.86), 0, 0.82, 'mostrador'),
+        pieza(rectangulo(0.08, 0.92, 0.59, 0.89), 0.82, 0.91, 'tablero'),
+        pieza(techo, alero - 0.18, alero, 'lona')
+      ]
     };
   };
 }
