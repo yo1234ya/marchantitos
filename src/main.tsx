@@ -4,12 +4,16 @@ import App from './App.tsx';
 import './index.css';
 import AccesoAdmin from './components/AccesoAdmin';
 
-ReactDOM.createRoot(
-    document.getElementById('root')!
-).render(
+const ruta = window.location.pathname.replace(/\/+$/, '') || '/';
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
-        <AccesoAdmin>
+        {ruta === '/admin' ? (
+            <AccesoAdmin>
+                <App />
+            </AccesoAdmin>
+        ) : (
             <App />
-        </AccesoAdmin>
+        )}
     </React.StrictMode>
 );
